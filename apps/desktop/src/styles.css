@@ -28,6 +28,24 @@ button {
   cursor: pointer;
 }
 
+/*
+ * Text inside a scrolling box needs a background painted inside that box.
+ *
+ * WebKitGTK composites the contents of a scrolling overflow box into their
+ * own transparent layer. Dark text drawn into that layer with no background
+ * beneath it loses subpixel (LCD) antialiasing and comes out grayscale and
+ * heavier, which reads as blurry next to the rest of the UI. The scroller's
+ * own background is painted in a different layer, so it does not count.
+ *
+ * Each scroller listed here declares its own background colour, and its
+ * direct children repaint that colour (zero specificity, so a child's own
+ * background still wins). The colour is the one already showing through, so
+ * nothing changes visually on platforms that do not composite this way.
+ */
+:where(.paper-table-wrap, .sync-panel, .workspace-tab-bar) > * {
+  background-color: inherit;
+}
+
 .app-frame {
   display: flex;
   height: 100vh;
@@ -927,6 +945,7 @@ body.workspace-tab-pointer-dragging * {
   flex: 1;
   overflow: auto;
   outline: none;
+  background: #ffffff;
 }
 
 .paper-table-wrap:focus-visible {
