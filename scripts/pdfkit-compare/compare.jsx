@@ -1,3 +1,4 @@
+import { stress } from "./stress.jsx";
 import { createRoot } from "react-dom/client";
 import { emit } from "@tauri-apps/api/event";
 import { invoke } from "@tauri-apps/api/core";
@@ -146,6 +147,11 @@ async function run(engine, kind, trial, file) {
 const results = [];
 async function compare() {
   const { kind, trial } = JSON.parse(new TextDecoder().decode(await readPdfFromDisk(dir, "trial.json")));
+  if (["long", "scan", "tabs"].includes(kind)) {
+    const row = await stress({ root, kind, trial, until, wait, dir });
+    await storePdfToDisk(dir, kind + "-" + trial + ".json", new TextEncoder().encode(JSON.stringify(row)));
+    return;
+  }
   // Use a distinct, equal-length PDF comment for each renderer. Otherwise
   // PDFKit's two modes can share a text or search cache keyed by digest.
   const source = fixture(kind, trial);

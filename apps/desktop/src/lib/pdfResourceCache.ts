@@ -8,12 +8,13 @@ type Job<T> = {
   reject: (error: unknown) => void;
 };
 
-// Keys include the document's content hash. Retain compressed images or text,
+// Keys include the document's immutable session identity. Retain compressed images or text,
 // never mounted DOM nodes, object URLs or full-size decoded canvases.
 export class PdfResourceCache<T> {
   private readonly cache = new Map<string, { value: T; bytes: number }>();
   private readonly pending = new Map<string, Job<T>>();
   private readonly queued = new Set<string>();
+  private generation = 0;
   private bytes = 0;
   private running = 0;
   private scheduled = false;
@@ -24,6 +25,12 @@ export class PdfResourceCache<T> {
     private readonly entryLimit: number,
     private readonly concurrency = 2
   ) {}
+
+  clear() {
+    this.generation++;
+    this.cache.clear();
+    this.bytes = 0;
+  }
 
   get(key: string, load: () => Promise<T>, request: PdfRequest = {}): Promise<T> {
     if (request.signal?.aborted) return Promise.reject(request.signal.reason);
@@ -78,11 +85,12 @@ export class PdfResourceCache<T> {
   }
 
   private async run(key: string, job: Job<T>) {
+    const generation = this.generation;
     this.running++;
     try {
       const value = await job.load();
       const bytes = this.measure(value);
-      if (bytes <= this.byteLimit) {
+      if (generation === this.generation && bytes <= this.byteLimit) {
         this.cache.set(key, { value, bytes });
         this.bytes += bytes;
         while (this.bytes > this.byteLimit || this.cache.size > this.entryLimit) {

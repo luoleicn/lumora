@@ -1,11 +1,20 @@
-// The session ID is the digest of an immutable PDF snapshot. Keep a bounded
+// Session IDs identify immutable PDF snapshots. Keep a bounded
 // set of normalized texts, never the search terms or previous match lists.
-use super::NativePdfSearchTarget;
 use std::collections::VecDeque;
 use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 
-const MAX_DOCUMENTS: usize = 8;
-const MAX_DOCUMENT_BYTES: usize = 4 * 1024 * 1024;
+static CACHE: LazyLock<DocumentTexts> = LazyLock::new(DocumentTexts::default);
+
+#[cfg(target_os = "macos")]
+pub(super) extern "C" fn trim_search() {
+    if let Ok(mut entries) = CACHE.0.lock() {
+        entries.clear();
+    }
+}
+
+const MAX_ENTRIES: usize = 256;
+const MAX_TOTAL_BYTES: usize = 32 * 1024 * 1024;
+const MAX_ENTRY_BYTES: usize = 4 * 1024 * 1024;
 type TextSlot = Arc<OnceLock<Result<Arc<str>, String>>>;
 
 #[derive(Default)]
@@ -26,20 +35,31 @@ impl DocumentTexts {
                 .unwrap_or_else(|| (id.to_owned(), TextSlot::default()));
             let slot = entry.1.clone();
             entries.push_back(entry);
-            if entries.len() > MAX_DOCUMENTS {
+            if entries.len() > MAX_ENTRIES {
                 entries.pop_front();
             }
             slot
         };
 
         // Concurrent queries share an extraction without holding the LRU
-        // lock while Poppler runs. Failures and oversize files are not retained.
+        // lock while PDFKit or Poppler runs. Failures and oversize files are not retained.
         let result = slot.get_or_init(|| extract().map(|text| normalize_pages(&text).into()));
-        if !matches!(result, Ok(text) if text.len() <= MAX_DOCUMENT_BYTES) {
+        if !matches!(result, Ok(text) if text.len() <= MAX_ENTRY_BYTES) {
             self.0
                 .lock()
                 .map_err(|e| e.to_string())?
                 .retain(|(_, value)| !Arc::ptr_eq(value, &slot));
+        }
+        let mut entries = self.0.lock().map_err(|e| e.to_string())?;
+        let mut bytes = 0;
+        for i in (0..entries.len()).rev() {
+            if let Some(Ok(value)) = entries[i].1.get() {
+                bytes += value.len();
+            }
+            if bytes > MAX_TOTAL_BYTES {
+                entries.drain(..=i);
+                break;
+            }
         }
         result.clone()
     }
@@ -57,22 +77,22 @@ fn normalize_pages(text: &str) -> String {
         .join("\x0c")
 }
 
-fn find_matches(text: &str, query: &str) -> Vec<NativePdfSearchTarget> {
-    let mut targets = Vec::new();
-    for (page_index, page) in text.split('\x0c').enumerate() {
-        for (page_match_index, _) in page.match_indices(query).enumerate() {
-            targets.push(NativePdfSearchTarget {
-                page_index,
-                page_match_index,
-                key: format!("native-pdf-search-target-{page_index}-{page_match_index}"),
-            });
-        }
-    }
-    targets
+// Only send counts. The UI resolves the selected occurrence to a page
+// lazily, avoiding millions of allocated strings for common characters.
+fn find_matches(text: &str, query: &str) -> Vec<u32> {
+    text.split('\x0c')
+        .map(|page| page.matches(query).count() as u32)
+        .collect()
 }
 
-pub(super) fn search(id: &str, query: &str) -> Result<Vec<NativePdfSearchTarget>, String> {
-    static CACHE: LazyLock<DocumentTexts> = LazyLock::new(DocumentTexts::default);
+pub(super) fn search(id: &str, query: &str, start: u32) -> Result<Vec<u32>, String> {
+    if start >= 100000 {
+        return Err("Invalid search page".into());
+    }
+    #[cfg(not(target_os = "macos"))]
+    if start != 0 {
+        return Ok(Vec::new());
+    }
     let query = query
         .split_whitespace()
         .collect::<Vec<_>>()
@@ -81,10 +101,10 @@ pub(super) fn search(id: &str, query: &str) -> Result<Vec<NativePdfSearchTarget>
     if query.is_empty() || query.chars().count() > 256 {
         return Ok(Vec::new());
     }
-    let text = CACHE.load(id, || {
+    let text = CACHE.load(&format!("{id}:{start}"), || {
         #[cfg(target_os = "macos")]
         {
-            super::pdfkit::full_text(id)
+            super::pdfkit::search_text(id, start)
         }
         #[cfg(not(target_os = "macos"))]
         {
@@ -114,12 +134,8 @@ mod tests {
     #[test]
     fn preserves_page_boundaries_and_occurrence_numbers() {
         let text = normalize_pages("A  robot\narm   robot arm\x0c\x0cROBOT ARM");
-        let positions: Vec<_> = find_matches(&text, "robot arm")
-            .iter()
-            .map(|m| (m.page_index, m.page_match_index))
-            .collect();
-        assert_eq!(positions, [(0, 0), (0, 1), (2, 0)]);
-        assert_eq!(find_matches(&text, "arm robot").len(), 1);
+        assert_eq!(find_matches(&text, "robot arm"), [2, 0, 1]);
+        assert_eq!(find_matches(&text, "arm robot"), [1, 0, 0]);
     }
 
     #[test]
@@ -141,7 +157,7 @@ mod tests {
             }
         });
         assert_eq!(count.into_inner(), 1);
-        for n in 0..MAX_DOCUMENTS {
+        for n in 0..MAX_ENTRIES {
             texts.load(&n.to_string(), || Ok("other".into())).unwrap();
         }
         assert_eq!(

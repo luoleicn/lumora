@@ -44,6 +44,7 @@ pub(crate) struct Layout {
 }
 
 extern "C" {
+    fn lumora_pdfkit_watch_pressure(web: *const c_void, trim_search: extern "C" fn());
     fn lumora_pdfkit_layout(
         web: *const c_void,
         owner: u64,
@@ -55,6 +56,14 @@ extern "C" {
         length: usize,
         detach: bool,
     ) -> i64;
+    fn lumora_pdfkit_scroll(
+        web: *const c_void,
+        owner: u64,
+        base: u64,
+        sequence: u64,
+        dx: f64,
+        dy: f64,
+    ) -> i32;
     fn lumora_pdfkit_surface(key: *const c_char, number: u32, pixels: u32) -> *mut c_void;
     fn lumora_pdfkit_present(
         web: *const c_void,
@@ -63,6 +72,19 @@ extern "C" {
         image: *const c_void,
     ) -> bool;
     fn CFRelease(image: *const c_void);
+}
+
+pub(crate) fn watch_pressure(app: &tauri::App) {
+    use tauri::Manager;
+    if let Some(webview) = app.get_webview_window("main") {
+        let _ = webview.with_webview(|platform| {
+            if let Some(wry) = platform.downcast_ref::<tauri_runtime_wry::Webview>() {
+                // SAFETY: the observer is bound to the main view's lifetime.
+                // trim_search is a static callback that only clears a locked cache.
+                unsafe { lumora_pdfkit_watch_pressure(wry.inner(), super::find::trim_search) };
+            }
+        });
+    }
 }
 
 struct Image(NonNull<c_void>);
@@ -128,6 +150,25 @@ pub(crate) async fn pdfkit_layout(webview: tauri::Webview, frame: Layout) -> Res
                 frame.detach,
             )
         }
+    })
+    .await
+}
+
+#[tauri::command]
+pub(crate) async fn pdfkit_scroll(
+    webview: tauri::Webview,
+    owner: u64,
+    base: u64,
+    sequence: u64,
+    dx: f64,
+    dy: f64,
+) -> Result<i32, String> {
+    if !dx.is_finite() || !dy.is_finite() || dx.abs() > 1e8 || dy.abs() > 1e8 {
+        return Err("Invalid PDFKit scroll position".into());
+    }
+    on_main(webview, move |web| {
+        // SAFETY: the view is borrowed only for the main-thread callback.
+        unsafe { lumora_pdfkit_scroll(web, owner, base, sequence, dx, dy) }
     })
     .await
 }

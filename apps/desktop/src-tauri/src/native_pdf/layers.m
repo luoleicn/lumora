@@ -1,6 +1,7 @@
 // All AppKit and Core Animation work runs in Tauri's with_webview callback.
 // The underlay never handles input. Selection, links and notes stay in WebKit.
 #import <AppKit/AppKit.h>
+#import <WebKit/WebKit.h>
 #import <IOSurface/IOSurface.h>
 #import <QuartzCore/QuartzCore.h>
 #import <objc/runtime.h>
@@ -19,9 +20,13 @@ typedef struct { Box rect; uint32_t number, pixels; } PageFrame;
 @interface LumoraUnderlay : NSView
 @property(nonatomic) uint64_t owner;
 @property(nonatomic) uint64_t revision;
+@property(nonatomic) uint64_t scrollSequence;
+@property(nonatomic) CGFloat cssScale;
 @property(nonatomic, strong) NSMutableDictionary<NSNumber *, LumoraPageLayer *> *pages;
 @property(nonatomic, strong) NSMutableArray<LumoraPageLayer *> *recent;
 @end
+
+static BOOL underPressure;
 
 @implementation LumoraUnderlay
 - (NSView *)hitTest:(NSPoint)point { return nil; }
@@ -48,17 +53,29 @@ typedef struct { Box rect; uint32_t number, pixels; } PageFrame;
     LumoraPageLayer *layer = _pages[key];
     [layer removeFromSuperlayer];
     [_pages removeObjectForKey:key];
-    if (!layer.wasVisible || !layer.contents) return;
+    if (underPressure || !layer.wasVisible || !layer.contents) return;
     [_recent addObject:layer];
+}
+
+// Include mounted and retiring surfaces in the same budget. New zoom
+// resolutions reserve their estimated storage before replacing old pixels.
+- (void)trimRecent {
     NSUInteger bytes = 0;
+    for (LumoraPageLayer *page in _pages.objectEnumerator) {
+        if (page.contents) bytes += IOSurfaceGetAllocSize((__bridge IOSurfaceRef)page.contents);
+        if (page.displayed != page.requested && page.frame.size.width > 0) {
+            CGFloat height = page.requested * page.frame.size.height / page.frame.size.width;
+            bytes += (NSUInteger)MIN(17000000., ceil(height) * page.requested) * 4;
+        }
+    }
+    NSUInteger recent = 0;
     for (NSUInteger i = _recent.count; i > 0; i--) {
-        bytes += IOSurfaceGetAllocSize((__bridge IOSurfaceRef)_recent[i - 1].contents);
-        if (bytes > 64 * 1024 * 1024) {
+        recent += IOSurfaceGetAllocSize((__bridge IOSurfaceRef)_recent[i - 1].contents);
+        if (recent > 64 * 1024 * 1024 || bytes + recent > 192 * 1024 * 1024 || _recent.count - i >= 3) {
             [_recent removeObjectsInRange:NSMakeRange(0, i)];
             break;
         }
     }
-    if (_recent.count > 3) [_recent removeObjectAtIndex:0];
 }
 
 - (LumoraPageLayer *)layerForNumber:(NSNumber *)key {
@@ -115,6 +132,8 @@ int64_t lumora_pdfkit_layout(const void *ptr, uint64_t owner, uint64_t revision,
         if (owner != host.owner || detach) [host reset];
         host.owner = owner;
         host.revision = revision;
+        host.scrollSequence = 0;
+        host.layer.sublayerTransform = CATransform3DIdentity;
         if (detach) {
             [host removeFromSuperview];
             return 0;
@@ -123,6 +142,7 @@ int64_t lumora_pdfkit_layout(const void *ptr, uint64_t owner, uint64_t revision,
         if (host.superview != parent) [parent addSubview:host positioned:NSWindowBelow relativeTo:web];
         NSRect frame = web.frame;
         CGFloat scale = frame.size.width / innerWidth;
+        host.cssScale = scale;
         if (scale <= 0 || frame.size.height <= 0) return -1;
         CGFloat origin = lumora_pdfkit_clip_origin(frame.size.height, innerHeight, scale, clip, parent.isFlipped);
         host.frame = NSMakeRect(frame.origin.x + clip.left * scale, frame.origin.y + origin,
@@ -144,6 +164,7 @@ int64_t lumora_pdfkit_layout(const void *ptr, uint64_t owner, uint64_t revision,
         for (NSNumber *key in host.pages.allKeys) {
             if (![keep containsObject:key]) [host retire:key];
         }
+        [host trimRecent];
         return mask;
     } @catch (NSException *exception) {
         [host reset];
@@ -165,10 +186,77 @@ bool lumora_pdfkit_present(const void *ptr, uint64_t owner, uint32_t number, IOS
     @try {
         layer.contents = (__bridge id)image;
         layer.displayed = layer.requested;
+        [host trimRecent];
         return true;
     } @catch (NSException *exception) {
         return false;
     } @finally {
         [CATransaction commit];
     }
+}
+
+
+// Offsets are absolute relative to the last measured layout. One transform
+// moves the entire layer tree, including previously prefetched neighbours.
+int32_t lumora_pdfkit_scroll(const void *ptr, uint64_t owner, uint64_t base,
+                              uint64_t sequence, double dx, double dy) {
+    if (!NSThread.isMainThread) return -1;
+    LumoraUnderlay *host = objc_getAssociatedObject((__bridge NSView *)ptr, &underlayKey);
+    if (!host || host.owner < owner || (host.owner == owner && host.revision < base)) return 0;
+    if (host.owner != owner || host.revision != base || host.scrollSequence >= sequence) return 1;
+    host.scrollSequence = sequence;
+    CGFloat x = -dx * host.cssScale, y = dy * host.cssScale;
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    @try {
+        host.layer.sublayerTransform = CATransform3DMakeTranslation(x, y, 0);
+        for (LumoraPageLayer *page in host.pages.objectEnumerator) {
+            if (!page.wasVisible && CGRectIntersectsRect(host.bounds, CGRectOffset(page.frame, x, y))) {
+                page.wasVisible = YES;
+            }
+        }
+        return 1;
+    } @catch (NSException *exception) {
+        return -1;
+    } @finally {
+        [CATransaction commit];
+    }
+}
+
+
+extern void lumora_pdfkit_trim_text(void);
+
+// Monitor memory pressure once for the lifetime of the main WKWebView.
+// Neither the source nor the handler keeps the window alive.
+void lumora_pdfkit_watch_pressure(const void *ptr, void (*trimSearch)(void)) {
+    static char pressureKey;
+    WKWebView *web = (__bridge WKWebView *)ptr;
+    if (!web || objc_getAssociatedObject(web, &pressureKey)) return;
+    dispatch_source_t monitor = dispatch_source_create(DISPATCH_SOURCE_TYPE_MEMORYPRESSURE, 0,
+        DISPATCH_MEMORYPRESSURE_WARN | DISPATCH_MEMORYPRESSURE_CRITICAL | DISPATCH_MEMORYPRESSURE_NORMAL,
+        dispatch_get_main_queue());
+    if (!monitor) return;
+    __weak WKWebView *weakWeb = web;
+    __weak dispatch_source_t weakMonitor = monitor;
+    dispatch_source_set_event_handler(monitor, ^{
+        WKWebView *view = weakWeb;
+        dispatch_source_t active = weakMonitor;
+        if (!view || !active) return;
+        underPressure = (dispatch_source_get_data(active) &
+            (DISPATCH_MEMORYPRESSURE_WARN | DISPATCH_MEMORYPRESSURE_CRITICAL)) != 0;
+        if (underPressure) {
+            LumoraUnderlay *host = objc_getAssociatedObject(view, &underlayKey);
+            [host.recent removeAllObjects];
+            dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+                trimSearch();
+                lumora_pdfkit_trim_text();
+            });
+        }
+        NSString *script = [NSString stringWithFormat:
+            @"window.dispatchEvent(new CustomEvent('lumora-pdf-memory-pressure',{detail:%@}))",
+            underPressure ? @"true" : @"false"];
+        [view evaluateJavaScript:script completionHandler:nil];
+    });
+    objc_setAssociatedObject(web, &pressureKey, monitor, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    dispatch_resume(monitor);
 }

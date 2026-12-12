@@ -9,8 +9,9 @@ import { clamp01, mergeNearbyRects, normalizeRect } from "@lumora/shared";
 import { PdfDecodedPages } from "../lib/pdfDecodedPages";
 import { MacPdfPage } from "./MacPdfPage";
 import { usePdfKitLayers } from "../hooks/usePdfKitLayers";
+import { usePdfMemoryPressure } from "../hooks/usePdfMemoryPressure";
+import { budgetPages, measurePageBytes, type PageMotion } from "../lib/pdfPageBudget";
 import { usePdfRenderWindow } from "../hooks/usePdfRenderWindow";
-import { NativePdfLinkLayer } from "./NativePdfLinkLayer";
 import { NativePdfPage } from "./NativePdfPage";
 import { NativePdfTextLayer } from "./NativePdfTextLayer";
 import { createId } from "../lib/id";
@@ -25,8 +26,7 @@ import {
   findInNativePdfText,
   shouldUseNativePdfRenderer,
   type NativePdfDocumentInfo,
-  type NativePdfInternalLinkTarget,
-  type NativePdfLink
+  type NativePdfInternalLinkTarget
 } from "../lib/nativePdfRenderer";
 import {
   findInPageTextLayer,
@@ -34,7 +34,7 @@ import {
   nextPdfSearchMatchIndex,
   previousPdfSearchMatchIndex,
   type PdfSearchMatch,
-  type PdfSearchTarget
+  type PdfSearchResults
 } from "../lib/pdfSearch";
 import {
   buildPdfPageMetrics,
@@ -225,10 +225,12 @@ function PdfReaderComponent({
   const [pendingScrollIntent, setPendingScrollIntent] = useState<PdfScrollIntent>();
   const useNativePageRenderer = nativePdfEnabled;
   const nativePdfSessionId = nativeRenderer.status === "ready" ? nativeRenderer.document.sessionId : undefined;
+  const memoryPressure = usePdfMemoryPressure();
   const recentPages = useMemo(
     () => active && usingPdfKit && !usingLayers && nativePdfSessionId ? new PdfDecodedPages() : undefined,
     [active, usingPdfKit, usingLayers, nativePdfSessionId]
   );
+  useLayoutEffect(() => recentPages?.setPressure(memoryPressure), [recentPages, memoryPressure]);
   // Passive cleanup runs after child layout cleanups have returned the URLs.
   useEffect(() => () => recentPages?.clear(), [recentPages]);
   const [numPages, setNumPages] = useState(0);
@@ -254,16 +256,17 @@ function PdfReaderComponent({
   // A link that fails to reach the system browser is otherwise silent: release
   // builds have no console, so the reader reports it inline.
   const [pdfLinkError, setPdfLinkError] = useState<string>();
-  // Plain-text URLs recovered from each page's text layer, by page index.
-  const [textLinks, setTextLinks] = useState<Record<number, NativePdfLink[]>>({});
   const [storedPdfSize, setStoredPdfSize] = useState<number>();
   const [rangeFallbackFileData, setRangeFallbackFileData] = useState<Uint8Array>();
   const [findMatches, setFindMatches] = useState<PdfSearchMatch[]>([]);
-  const [searchTargets, setSearchTargets] = useState<PdfSearchTarget[]>([]);
+  const [searchTargets, setSearchTargets] = useState<PdfSearchResults>([]);
   const [activeMatchIndex, setActiveMatchIndex] = useState(-1);
   const [nativeFindQuery, setNativeFindQuery] = useState("");
   const pendingFindDirection = useRef<"next" | "previous" | undefined>(undefined);
-  const searchTargetsRef = useRef<PdfSearchTarget[]>([]);
+  const searchTargetsRef = useRef<PdfSearchResults>([]);
+  const activeTarget = activeMatchIndex >= 0 ? searchTargets.at(activeMatchIndex) : undefined;
+  const startFindNow = useRef<(() => void) | undefined>(undefined);
+  const lastSearched = useRef<PDFDocumentProxy | string | undefined>(undefined);
   const effectiveFileData = fileData ?? rangeFallbackFileData;
   const documentFile = useMemo(
     () => {
@@ -329,9 +332,19 @@ function PdfReaderComponent({
   }, [active, numPages, pageRange]);
 
   const [screenScale, setScreenScale] = useState(() => window.devicePixelRatio || 1);
+  const motion = useRef<PageMotion>({ direction: 1, fast: false });
+  const lastScroll = useRef({ time: 0, top: 0 });
+  const { direction, fast } = motion.current;
+  const plan = useMemo(() => {
+    if (!nativePdfEnabled && !pdfRenderPolicy.macWebKit) return { indexes: mountedIndexes, order: [] };
+    return budgetPages(mountedIndexes, visibleRange, (index) =>
+      measurePageBytes(renderedPageWidth, pageAspectRatios[index] ?? defaultPdfPageAspectRatio,
+        screenScale, pdfRenderPolicy), { direction, fast }, memoryPressure);
+  }, [nativePdfEnabled, pdfRenderPolicy, mountedIndexes, visibleRange, renderedPageWidth,
+    pageAspectRatios, screenScale, direction, fast, memoryPressure]);
   const { pages: virtualPageIndexes, settle: settleMacPage } = usePdfRenderWindow(
     pdfRenderPolicy.macWebKit ? nativePdfSessionId ?? pdfDocument : undefined,
-    mountedIndexes, visibleRange, renderedPageWidth, screenScale
+    plan.indexes, visibleRange, renderedPageWidth, screenScale, plan.order, fast
   );
   const recordPageRatio = useCallback((index: number, ratio: number) => {
     if (!Number.isFinite(ratio) || ratio <= 0) return;
@@ -353,20 +366,6 @@ function PdfReaderComponent({
     const timer = window.setTimeout(() => setPdfLinkError(undefined), 6000);
     return () => window.clearTimeout(timer);
   }, [pdfLinkError]);
-
-  useEffect(() => {
-    setTextLinks({});
-  }, [nativePdfSessionId]);
-
-  const linksByPage = useMemo(() => {
-    if (nativeRenderer.status !== "ready") {
-      return [];
-    }
-    return nativeRenderer.document.pages.map((page, index) => {
-      const detected = textLinks[index];
-      return detected?.length ? [...page.links, ...detected] : page.links;
-    });
-  }, [nativeRenderer, textLinks]);
 
   useEffect(() => {
     let cancelled = false;
@@ -430,6 +429,7 @@ function PdfReaderComponent({
     setPdfDocument(undefined);
     setNativeRenderer({ status: next !== "pdfjs" ? "loading" : "disabled" });
     setLoadError(undefined);
+    lastSearched.current = undefined;
     setMacEngine(next);
     setRendererNotice(fallback ? "PDFKit could not display this PDF. Using PDF.js." :
       next === "pdfkit" ? "Using PDFKit (Native Layers)" : next === "pdfkit-png" ? "Using PDFKit (PNG)" : "Using PDF.js");
@@ -438,9 +438,11 @@ function PdfReaderComponent({
   useLayoutEffect(() => { switchEngineRef.current = switchMacEngine; }, [switchMacEngine]);
   // Both PDFKit displays share the same open session and text/search data.
   const fallbackToPdfJs = useCallback(() => switchEngineRef.current("pdfjs", true), []);
+  const layoutKey = useMemo(() => ({ pageMetrics, virtualPageIndexes, screenScale }),
+    [pageMetrics, virtualPageIndexes, screenScale]);
   const syncLayers = usePdfKitLayers(
     active && usingLayers ? nativePdfSessionId : undefined, scrollRef, settleMacPage,
-    () => switchEngineRef.current("pdfkit-png", true)
+    () => switchEngineRef.current("pdfkit-png", true), layoutKey
   );
   useEffect(() => {
     if (!rendererNotice) return;
@@ -448,7 +450,20 @@ function PdfReaderComponent({
     return () => window.clearTimeout(timer);
   }, [rendererNotice]);
 
+  // A hidden PDFKit tab keeps its scroll and zoom, but doesn't need an
+  // open PDFDocument, a text document, or an immutable file snapshot.
+  const suspendPdfKit = usingPdfKit && !active;
   useEffect(() => {
+    if (suspendPdfKit) {
+      if (!scrollCoordinatorRef.current.isRestoring) {
+        initialScrollRestoreRef.current = scrollRef.current?.scrollTop ?? initialScrollRestoreRef.current;
+      }
+      scrollCoordinatorRef.current.resetForDocument();
+      setPendingScrollIntent(undefined);
+      setNumPages(0);
+      setNativeRenderer({ status: "disabled" });
+      return;
+    }
     if (!nativePdfEnabled || (!hasNativePdfPath && !fileData)) {
       setNativeRenderer({ status: "disabled" });
       return;
@@ -484,7 +499,7 @@ function PdfReaderComponent({
       cancelled = true;
       if (opened) closePdfKitDocument(opened);
     };
-  }, [fileData, fileStorageDirectory, hasNativePdfPath, nativePdfEnabled, storedPdfFileName, paper?.id, usingPdfKit, fallbackToPdfJs]);
+  }, [fileData, fileStorageDirectory, hasNativePdfPath, nativePdfEnabled, storedPdfFileName, paper?.id, usingPdfKit, fallbackToPdfJs, suspendPdfKit]);
 
   useLayoutEffect(() => {
     const element = scrollRef.current;
@@ -552,6 +567,7 @@ function PdfReaderComponent({
     setNumPages(0);
     pdfDocumentRef.current = undefined;
     setPdfDocument(undefined);
+    lastSearched.current = undefined;
     setPageAspectRatios({});
     setPageRange(initialPageRange);
     setVisibleRange(initialPageRange);
@@ -913,12 +929,20 @@ function PdfReaderComponent({
 
     let cancelled = false;
     let frame: number | undefined;
-    const timer = window.setTimeout(async () => {
+    const identity = nativePdfSessionId ?? pdfDocument;
+    const search = async () => {
+      if (cancelled || !startFindNow.current) return;
+      window.clearTimeout(timer);
+      startFindNow.current = undefined;
       try {
+        // Show matches for mounted pages without waiting for the last page.
+        if (nativePdfSessionId && Array.from(query).length <= 256) setNativeFindQuery(query);
         const targets = nativePdfSessionId
-          ? await findInNativePdfText(nativePdfSessionId, query)
+          ? await findInNativePdfText(nativePdfSessionId, query, numPages, () => cancelled, (totalMatches) =>
+            onPdfSearchUpdate?.({ totalMatches, activeMatchIndex: -1, pending: true }))
           : await findInPdfText(pdfDocument!, query, () => cancelled);
         if (cancelled) return;
+        lastSearched.current = identity;
         setSearchTargets(targets);
         searchTargetsRef.current = targets;
         if (nativePdfSessionId) {
@@ -936,20 +960,27 @@ function PdfReaderComponent({
           onPdfSearchUpdate?.({ totalMatches: targets.length, activeMatchIndex: -1 });
         }
       } catch {
-        if (!cancelled) onPdfSearchUpdate?.({ totalMatches: 0, activeMatchIndex: -1 });
+        if (!cancelled) {
+          setNativeFindQuery("");
+          onPdfSearchUpdate?.({ totalMatches: 0, activeMatchIndex: -1 });
+        }
       }
-    }, 120);
+    };
+    const timer = window.setTimeout(search, lastSearched.current === identity ? 12 : 45);
+    startFindNow.current = () => { void search(); };
     return () => {
       cancelled = true;
+      startFindNow.current = undefined;
       window.clearTimeout(timer);
       if (frame !== undefined) cancelAnimationFrame(frame);
     };
-  }, [pdfDocument, nativePdfSessionId, pdfSearchQuery, active, onPdfSearchUpdate]);
+  }, [pdfDocument, nativePdfSessionId, numPages, pdfSearchQuery, active, onPdfSearchUpdate]);
 
   function navigateToMatch(direction: "next" | "previous", current: number) {
     const targets = searchTargetsRef.current;
     if (!targets.length) {
       pendingFindDirection.current = direction;
+      startFindNow.current?.();
       return;
     }
     const index = direction === "next"
@@ -957,7 +988,8 @@ function PdfReaderComponent({
       : previousPdfSearchMatchIndex(current, targets.length);
     setActiveMatchIndex(index);
     onPdfSearchUpdate?.({ totalMatches: targets.length, activeMatchIndex: index });
-    scrollToPage(targets[index].pageIndex, "smooth");
+    const target = targets.at(index);
+    if (target) scrollToPage(target.pageIndex, "smooth");
   }
 
   function goToNextFindMatch() { navigateToMatch("next", activeMatchIndex); }
@@ -1165,8 +1197,16 @@ function PdfReaderComponent({
   }
 
   function handleReaderScroll() {
-    syncLayers();
+    syncLayers("scroll");
     const scrollTop = scrollRef.current?.scrollTop ?? 0;
+    const now = performance.now();
+    const delta = scrollTop - lastScroll.current.top;
+    if (delta) {
+      const elapsed = Math.max(1, now - lastScroll.current.time);
+      motion.current = { direction: delta > 0 ? 1 : -1,
+        fast: Math.abs(delta) > viewportHeight || (elapsed < 100 && Math.abs(delta) / elapsed > 3) };
+      lastScroll.current = { time: now, top: scrollTop };
+    }
     updatePageRange(scrollTop);
     if (scrollCoordinatorRef.current.isRestoring) {
       return;
@@ -1214,8 +1254,11 @@ function PdfReaderComponent({
     pendingZoomRef.current = undefined;
     onViewStateChangeRef.current?.(resolvePdfExitViewState({
       pendingViewState: pending,
-      currentScrollTop: scrollRef.current?.scrollTop,
-      restoredScrollTop: viewState?.scrollTop,
+      // An inactive PDFKit tab has released its pages, so its DOM scroll
+      // height can be zero even though it has a nonzero saved position.
+      currentScrollTop: scrollCoordinatorRef.current.isRestoring
+        ? initialScrollRestoreRef.current : scrollRef.current?.scrollTop,
+      restoredScrollTop: initialScrollRestoreRef.current,
       pendingZoom,
       currentZoom: zoomRef.current,
       hasExplicitZoom: hasExplicitZoomRef.current
@@ -1343,18 +1386,6 @@ function PdfReaderComponent({
     }
     linkReturnControllerRef.current!.beginLink(element.scrollTop);
     scrollToPdfOffset(destinationTop, "auto");
-  }, []);
-
-  const registerTextLinks = useCallback((pageNumber: number, links: NativePdfLink[]) => {
-    setTextLinks((current) => {
-      const existing = current[pageNumber - 1];
-      if (existing === undefined ? links.length === 0 : sameTextLinks(existing, links)) {
-        // Re-parsing a page must not hand back a fresh array forever: that would
-        // re-render the link layer on every text load.
-        return current;
-      }
-      return { ...current, [pageNumber - 1]: links };
-    });
   }, []);
 
   const handleNativePdfExternalLink = useCallback((url: string) => {
@@ -1570,12 +1601,8 @@ function PdfReaderComponent({
                     page={nativeRenderer.document.pages[index]}
                     cssHeight={pageMetrics.heights[index]}
                     findQuery={nativeFindQuery}
-                    activeMatch={searchTargets[activeMatchIndex]?.pageIndex === index
-                      ? searchTargets[activeMatchIndex].pageMatchIndex : undefined}
-                    onTextLinks={registerTextLinks}
-                  />
-                  <NativePdfLinkLayer
-                    links={linksByPage[index] ?? nativeRenderer.document.pages[index].links}
+                    activeMatch={activeTarget?.pageIndex === index ? activeTarget.pageMatchIndex : undefined}
+                    pageCount={nativeRenderer.document.pages.length}
                     onInternalLink={handleNativePdfInternalLink}
                     onExternalLink={handleNativePdfExternalLink}
                   />
@@ -1680,7 +1707,6 @@ function PdfReaderComponent({
                     {findMatches
                       .filter((match) => match.pageIndex === index)
                       .map((match) => {
-                        const activeTarget = searchTargets[activeMatchIndex];
                         const isActive = activeTarget?.pageIndex === match.pageIndex
                           && activeTarget.pageMatchIndex === match.matchIndex;
                         return (
@@ -1802,19 +1828,6 @@ function annotationsEqual(previous: Annotation[], next: Annotation[]) {
       && annotation.pageIndex === nextAnnotation.pageIndex
       && annotation.rects === nextAnnotation.rects
       && annotation.notePosition === nextAnnotation.notePosition;
-  });
-}
-
-function sameTextLinks(previous: NativePdfLink[], next: NativePdfLink[]) {
-  return previous.length === next.length && previous.every((link, index) => {
-    const nextLink = next[index];
-    return link.x === nextLink.x
-      && link.y === nextLink.y
-      && link.width === nextLink.width
-      && link.target.kind === nextLink.target.kind
-      && (link.target.kind !== "external"
-        || nextLink.target.kind !== "external"
-        || link.target.url === nextLink.target.url);
   });
 }
 

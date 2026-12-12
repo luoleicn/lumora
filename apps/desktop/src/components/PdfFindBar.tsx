@@ -50,7 +50,8 @@ export function PdfFindBar({
   }
 
   const hasQuery = query.trim().length > 0;
-  const matchLabel = pending && hasQuery ? "Searching…" : hasQuery
+  const pendingLabel = totalMatches > 0 ? totalMatches + "+ results…" : "Searching…";
+  const matchLabel = pending && hasQuery ? pendingLabel : hasQuery
     ? totalMatches > 0
       ? activeMatchIndex >= 0
         ? `${activeMatchIndex + 1} of ${totalMatches}`

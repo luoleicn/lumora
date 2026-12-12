@@ -1,4 +1,6 @@
 mod find;
+#[cfg(any(test, not(target_os = "macos")))]
+mod words;
 #[cfg(target_os = "macos")]
 pub(crate) mod layers;
 #[cfg(target_os = "macos")]
@@ -42,6 +44,7 @@ pub(crate) struct NativePdfPageInfo {
     width: f64,
     height: f64,
     #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[serde(default)]
     links: Vec<NativePdfLink>,
 }
 
@@ -50,14 +53,6 @@ pub(crate) struct NativePdfPageInfo {
 pub(crate) struct NativePdfDocumentInfo {
     session_id: String,
     pages: Vec<NativePdfPageInfo>,
-}
-
-#[derive(serde::Serialize)]
-#[serde(rename_all = "camelCase")]
-pub(crate) struct NativePdfSearchTarget {
-    page_index: usize,
-    page_match_index: usize,
-    key: String,
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -87,9 +82,9 @@ pub(crate) enum NativePdfLinkTarget {
     External { url: String },
 }
 
-// Async + spawn_blocking: opening a document reads, hashes and snapshots the
-// whole file — as a synchronous command that all ran on the main thread and
-// froze the window for large PDFs.
+// Snapshot creation and PDF metadata access must stay off the main thread.
+// PDFKit can open a private disk snapshot directly. Poppler uses a digest-
+// addressed copy shared between its separate command-line tools.
 #[tauri::command]
 pub(crate) async fn native_pdf_open_path(
     dir: String,
@@ -98,9 +93,16 @@ pub(crate) async fn native_pdf_open_path(
     tauri::async_runtime::spawn_blocking(move || {
         validate_file_name(&file_name)?;
         let path = std::path::Path::new(&dir).join(&file_name);
-        let bytes = std::fs::read(&path)
-            .map_err(|error| format!("Failed to open native PDF {}: {error}", path.display()))?;
-        open_pdf_bytes(&bytes)
+        #[cfg(target_os = "macos")]
+        {
+            pdfkit::open_path(&path)
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let bytes = std::fs::read(&path)
+                .map_err(|error| format!("Failed to open native PDF {}: {error}", path.display()))?;
+            open_pdf_bytes(&bytes)
+        }
     })
     .await
     .map_err(|error| format!("Native PDF open task failed: {error}"))?
@@ -225,7 +227,7 @@ pub(crate) async fn native_pdf_render_page(
 }
 
 #[cfg(not(target_os = "macos"))]
-fn page_text(session_id: &str, page_number: u32) -> Result<String, String> {
+fn page_text(session_id: &str, page_number: u32) -> Result<Vec<u8>, String> {
     let pdf_path = session_path(session_id)?;
     let page = page_number.to_string();
     let output = std::process::Command::new("pdftotext")
@@ -242,17 +244,17 @@ fn page_text(session_id: &str, page_number: u32) -> Result<String, String> {
     }
     let text = String::from_utf8(output.stdout)
         .map_err(|error| format!("Native PDF text is not valid UTF-8: {error}"))?;
-    Ok(strip_non_xml_characters(&text))
+    words::from_poppler(&strip_non_xml_characters(&text))
 }
 
 #[tauri::command]
 pub(crate) async fn native_pdf_page_text(
     session_id: String,
     page_number: u32,
-) -> Result<String, String> {
+) -> Result<tauri::ipc::Response, String> {
     tauri::async_runtime::spawn_blocking(move || {
         validate_page_number(page_number)?;
-        page_text(&session_id, page_number)
+        page_text(&session_id, page_number).map(tauri::ipc::Response::new)
     })
     .await
     .map_err(|error| format!("Native PDF text task failed: {error}"))?
@@ -263,10 +265,12 @@ pub(crate) async fn native_pdf_page_text(
 /// control character such as U+0001 inside a `<word>`. XML 1.0 forbids those,
 /// and a strict DOM parser stops at the first one and keeps only the prefix it
 /// already built: every later word silently disappears from the text layer.
+#[cfg(any(test, not(target_os = "macos")))]
 fn strip_non_xml_characters(value: &str) -> String {
     value.chars().filter(|character| is_xml_character(*character)).collect()
 }
 
+#[cfg(any(test, not(target_os = "macos")))]
 fn is_xml_character(character: char) -> bool {
     matches!(character, '\u{9}' | '\u{A}' | '\u{D}')
         || matches!(character, '\u{20}'..='\u{D7FF}')
@@ -278,8 +282,9 @@ fn is_xml_character(character: char) -> bool {
 pub(crate) async fn native_pdf_search(
     session_id: String,
     query: String,
-) -> Result<Vec<NativePdfSearchTarget>, String> {
-    tauri::async_runtime::spawn_blocking(move || find::search(&session_id, &query))
+    start: u32,
+) -> Result<Vec<u32>, String> {
+    tauri::async_runtime::spawn_blocking(move || find::search(&session_id, &query, start))
         .await
         .map_err(|error| format!("Native PDF search task failed: {error}"))?
 }

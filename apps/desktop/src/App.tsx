@@ -819,7 +819,7 @@ export default function App() {
 
   // PDF bytes are large and each retained Uint8Array prevents the corresponding
   // document from being reclaimed. Disk-backed readers now open their native
-  // path directly (Poppler on Linux, PDF.js ranges elsewhere), so this cache is
+  // path directly (PDFKit, Poppler or PDF.js ranges), so this cache is
   // reserved for legacy IndexedDB PDFs. Details loads disk bytes only when its
   // explicit metadata extraction action needs them.
   useEffect(() => {

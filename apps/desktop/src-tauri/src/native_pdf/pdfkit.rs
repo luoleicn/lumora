@@ -74,11 +74,50 @@ fn request(id: &str, op: &CStr, input: &[u8], page: u32, width: u32) -> Result<V
     result.value
 }
 
+// Disk sessions are keyed by the file version. This is an internal cache
+// key only. FileAsset.sha256 and the sync/annotation identity stay unchanged.
+pub(super) fn open_path(path: &std::path::Path) -> Result<NativePdfDocumentInfo, String> {
+    use sha2::{Digest, Sha256};
+    use std::os::unix::fs::MetadataExt;
+    let path = path.canonicalize().map_err(|e| e.to_string())?;
+    let version = || -> Result<String, String> {
+        let m = path.metadata().map_err(|e| e.to_string())?;
+        if !m.is_file() {
+            return Err("Expected a regular PDF file".into());
+        }
+        let mut digest = Sha256::new();
+        digest.update(b"pdfkit-file-v1");
+        for value in [
+            m.dev(),
+            m.ino(),
+            m.len(),
+            m.mtime() as u64,
+            m.mtime_nsec() as u64,
+            m.ctime() as u64,
+            m.ctime_nsec() as u64,
+        ] {
+            digest.update(value.to_le_bytes());
+        }
+        Ok(hex::encode(digest.finalize()))
+    };
+    let id = version()?;
+    let data = request(&id, c"path", path.as_os_str().as_encoded_bytes(), 0, 0)?;
+    if version().as_ref() != Ok(&id) {
+        let _ = close(&id);
+        return Err("PDF changed while opening".into());
+    }
+    decode_document(id, &data)
+}
+
 pub(super) fn open_pdf_bytes(bytes: &[u8]) -> Result<NativePdfDocumentInfo, String> {
     use sha2::{Digest, Sha256};
     let session_id = hex::encode(Sha256::digest(bytes));
     let data = request(&session_id, c"open", bytes, 0, 0)?;
-    match serde_json::from_slice::<Vec<NativePdfPageInfo>>(&data) {
+    decode_document(session_id, &data)
+}
+
+fn decode_document(session_id: String, data: &[u8]) -> Result<NativePdfDocumentInfo, String> {
+    match serde_json::from_slice::<Vec<NativePdfPageInfo>>(data) {
         Ok(pages) => Ok(NativePdfDocumentInfo { session_id, pages }),
         Err(error) => {
             let _ = close(&session_id);
@@ -95,14 +134,12 @@ pub(super) fn render_page(id: &str, page: u32, width: u32) -> Result<Vec<u8>, St
     request(id, c"render", &[], page, width)
 }
 
-pub(super) fn page_text(id: &str, page: u32) -> Result<String, String> {
-    String::from_utf8(request(id, c"text", &[], page, 0)?)
-        .map(|s| super::strip_non_xml_characters(&s))
-        .map_err(|e| e.to_string())
+pub(super) fn page_text(id: &str, page: u32) -> Result<Vec<u8>, String> {
+    request(id, c"text", &[], page, 0)
 }
 
-pub(super) fn full_text(id: &str) -> Result<String, String> {
-    String::from_utf8(request(id, c"search", &[], 0, 0)?).map_err(|e| e.to_string())
+pub(super) fn search_text(id: &str, first: u32) -> Result<String, String> {
+    String::from_utf8(request(id, c"search", &[], first, 0)?).map_err(|e| e.to_string())
 }
 
 #[cfg(test)]
@@ -162,14 +199,45 @@ mod tests {
     }
 
     #[test]
+    fn disk_sessions_keep_a_snapshot_across_replacements() {
+        let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("测试 paper.pdf");
+        std::fs::write(&path, fixture()).unwrap();
+        let first = open_path(&path).unwrap();
+        let duplicate = open_path(&path).unwrap();
+        assert_eq!(first.session_id, duplicate.session_id);
+        close(&duplicate.session_id).unwrap();
+        let replacement = String::from_utf8(fixture())
+            .unwrap()
+            .replace("Test A&B", "Next A&B");
+        std::fs::write(&path, replacement).unwrap();
+        let second = open_path(&path).unwrap();
+        assert_ne!(first.session_id, second.session_id);
+        std::fs::remove_file(&path).unwrap();
+        assert!(search_text(&first.session_id, 0).unwrap().contains("Test"));
+        assert!(search_text(&second.session_id, 0).unwrap().contains("Next"));
+        close(&first.session_id).unwrap();
+        close(&second.session_id).unwrap();
+        assert!(page_text(&second.session_id, 1).is_err());
+        std::fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
     fn crop_rotation_links_text_and_retina_pixels_align() {
         let bytes = fixture();
-        let doc = open_pdf_bytes(&bytes).unwrap();
+        let mut doc = open_pdf_bytes(&bytes).unwrap();
         let id = &doc.session_id;
         let duplicate = open_pdf_bytes(&bytes).unwrap();
         close(&duplicate.session_id).unwrap();
         assert_eq!(doc.pages.len(), 2);
-        for (i, page) in doc.pages.iter().enumerate() {
+        for (i, page) in doc.pages.iter_mut().enumerate() {
+            assert!(page.links.is_empty());
+            let text = page_text(id, i as u32 + 1).unwrap();
+            assert_eq!(&text[..4], b"LPW1");
+            let n = u32::from_le_bytes(text[8..12].try_into().unwrap()) as usize;
+            page.links = serde_json::from_slice(&text[text.len() - n..]).unwrap();
+            assert!(text.windows(3).any(|v| v == b"A&B"));
             let (w, h, x, y) = if i == 0 {
                 (600., 800., 0.1, 0.2)
             } else {
@@ -201,13 +269,9 @@ mod tests {
             let pixel_y = ((link.y + link.height / 2.) * frame.height as f64) as usize;
             let pixel = pixel_y * frame.line_size + pixel_x * frame.color_type.samples();
             assert_eq!(&output[pixel..pixel + 3], &[0, 0, 255]);
-            let text = page_text(id, i as u32 + 1).unwrap();
-            assert!(text.contains("A&amp;B"), "{text}");
         }
         assert!(doc.pages[0].links.iter().any(|l| matches!(l.target, NativePdfLinkTarget::Internal {page_index:1,top:Some(y)} if (y-0.2).abs() < 0.001)), "{:?}",doc.pages[0].links);
-        let hits = find::search(id, "test  a&b").unwrap();
-        assert_eq!(hits.len(), 2);
-        assert_eq!(hits[1].page_index, 1);
+        assert_eq!(find::search(id, "test  a&b", 0).unwrap(), [1, 1]);
         assert!(render_page(id, 1, 8192).is_err());
         assert!(render_page(id, 3, 512).is_err());
         close(id).unwrap();

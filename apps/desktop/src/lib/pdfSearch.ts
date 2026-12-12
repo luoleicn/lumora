@@ -25,6 +25,30 @@ export type PdfSearchTarget = {
   key: string;
 };
 
+export type PdfSearchResults = Pick<PdfSearchTarget[], "length" | "at">;
+
+// A per-page prefix sum keeps memory proportional to pages, even for a
+// one-letter query in a textbook. Materialize only the chosen match.
+export function pageSearchResults(counts: number[]): PdfSearchResults {
+  let length = 0;
+  const ends = counts.map((count) => length += count);
+  return {
+    length,
+    at(index) {
+      if (index < 0 || index >= length) return undefined;
+      let start = 0;
+      let end = ends.length;
+      while (start < end) {
+        const mid = (start + end) >>> 1;
+        if (ends[mid] > index) end = mid;
+        else start = mid + 1;
+      }
+      const pageMatchIndex = index - (ends[start - 1] ?? 0);
+      return { pageIndex: start, pageMatchIndex, key: "native-" + start + "-" + pageMatchIndex };
+    }
+  };
+}
+
 export function nextPdfSearchMatchIndex(activeIndex: number, totalMatches: number): number {
   if (totalMatches <= 0) return -1;
   return activeIndex < 0 || activeIndex >= totalMatches - 1 ? 0 : activeIndex + 1;
@@ -43,6 +67,10 @@ const pageItems = new PdfResourceCache<string[]>(
   (items) => items.reduce((total, item) => total + 2 * item.length + 24, 0),
   8 * 1024 * 1024, 256
 );
+
+export function clearPdfSearchCache() {
+  pageItems.clear();
+}
 
 function searchableItems(document: PDFDocumentProxy, pageNumber: number) {
   let id = documentIds.get(document);

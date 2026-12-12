@@ -60,6 +60,7 @@ pub fn run() {
             #[cfg(target_os = "macos")]
             {
                 macos::enable_trackpad_pinch_zoom(app);
+                native_pdf::layers::watch_pressure(app);
                 macos::install_key_shortcut_monitor(app.handle().clone());
             }
             // macOS uses `app` above; other platforms have no native setup yet.
@@ -84,6 +85,8 @@ pub fn run() {
             native_pdf::native_pdf_close,
             #[cfg(target_os = "macos")]
             native_pdf::layers::pdfkit_layout,
+            #[cfg(target_os = "macos")]
+            native_pdf::layers::pdfkit_scroll,
             #[cfg(target_os = "macos")]
             native_pdf::layers::pdfkit_paint,
             native_pdf::native_pdf_open_path,

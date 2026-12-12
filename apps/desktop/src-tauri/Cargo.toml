@@ -17,6 +17,7 @@ tauri-build = { version = "=3.0.0-alpha.4", features = [] }
 cc = "1"
 
 [dependencies]
+quick-xml = "0.41"
 percent-encoding = "2"
 flate2 = "1"
 hex = "0.4"

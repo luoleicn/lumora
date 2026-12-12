@@ -12,12 +12,23 @@ export class PdfDecodedPages {
   private entries: DecodedPage[] = [];
   private readonly maxBytes = 64 * 1024 * 1024;
 
+  private constrained = false;
+
+  setPressure(constrained: boolean) {
+    this.constrained = constrained;
+    if (constrained) this.clear();
+  }
+
   take(page: string, width: number) {
     const index = this.entries.findIndex((image) => image.page === page && image.width === width);
     return index < 0 ? undefined : this.entries.splice(index, 1)[0];
   }
 
   put(image: DecodedPage) {
+    if (this.constrained) {
+      URL.revokeObjectURL(image.url);
+      return;
+    }
     const duplicate = this.take(image.page, image.width);
     if (duplicate && duplicate.url !== image.url) URL.revokeObjectURL(duplicate.url);
     this.entries.push(image);

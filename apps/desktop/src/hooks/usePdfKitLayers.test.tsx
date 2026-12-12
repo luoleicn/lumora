@@ -15,8 +15,8 @@ let top: number;
 
 function Reader({ session, pixels }: { session?: string; pixels: number }) {
   const ref = useRef<HTMLDivElement>(null);
-  const sync = usePdfKitLayers(session, ref, present, fallback);
-  return <div ref={ref} onScroll={sync}><div data-pdf-surface={3} data-pixels={pixels} /></div>;
+  const sync = usePdfKitLayers(session, ref, present, fallback, { pixels });
+  return <div ref={ref} onScroll={() => sync("scroll")}><div data-pdf-surface={3} data-pixels={pixels} /></div>;
 }
 
 async function show(session?: string, pixels = 1600) {
@@ -24,6 +24,7 @@ async function show(session?: string, pixels = 1600) {
 }
 
 beforeEach(() => {
+  vi.useFakeTimers();
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
   vi.stubGlobal("ResizeObserver", class { observe() {} disconnect() {} });
   top = -100;
@@ -35,6 +36,7 @@ beforeEach(() => {
 });
 afterEach(() => {
   act(() => root.unmount());
+  vi.useRealTimers();
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
   vi.resetAllMocks();
@@ -42,17 +44,25 @@ afterEach(() => {
 
 it("updates geometry during a draw without repainting and releases inactive views", async () => {
   let complete!: (value: boolean) => void;
-  vi.mocked(invoke).mockImplementation(async (command) => command === "pdfkit_layout" ? 0 :
+  vi.mocked(invoke).mockImplementation(async (command) => command === "pdfkit_scroll" ? 1 : command === "pdfkit_layout" ? 0 :
     new Promise((resolve) => { complete = resolve; }));
   await show("one");
   const owner = Number(document.documentElement.dataset.pdfUnderlay);
   expect(owner).toBeGreaterThan(0);
-  top = -260;
-  await act(async () => { host.firstElementChild!.dispatchEvent(new Event("scroll")); });
+  const reads = vi.mocked(HTMLElement.prototype.getBoundingClientRect).mock.calls.length;
+  await act(async () => {
+    const scroll = host.firstElementChild!;
+    scroll.scrollTop = 50;
+    scroll.dispatchEvent(new Event("scroll"));
+    scroll.scrollTop = 160;
+    scroll.dispatchEvent(new Event("scroll"));
+    vi.advanceTimersByTime(20);
+  });
   const calls = vi.mocked(invoke).mock.calls;
   expect(calls.filter(([name]) => name === "pdfkit_paint")).toHaveLength(1);
-  expect(calls.at(-1)?.[1]).toMatchObject({ frame: { owner, revision: 2, clip: { left: 240, top: 90 },
-    pages: [{ number: 3, pixels: 1600, rect: { top: -260 } }] } });
+  expect(calls.filter(([name]) => name === "pdfkit_scroll")).toHaveLength(1);
+  expect(calls.at(-1)?.[1]).toMatchObject({ owner, base: 1, sequence: 1, dx: 0, dy: 160 });
+  expect(HTMLElement.prototype.getBoundingClientRect).toHaveBeenCalledTimes(reads);
   await show();
   expect(document.documentElement.dataset.pdfUnderlay).toBeUndefined();
   expect(calls.at(-1)?.[1]).toMatchObject({ frame: { owner, detach: true, pages: [] } });

@@ -1,7 +1,8 @@
 import { PdfResourceCache, type PdfRequest } from "./pdfResourceCache";
 import { invoke } from "@tauri-apps/api/core";
 import type { PdfRenderPolicy } from "./pdfRenderPolicy";
-import type { PdfSearchTarget } from "./pdfSearch";
+import { decodeNativeWords, type NativePdfWord } from "./nativePdfWords";
+import { pageSearchResults, type PdfSearchResults } from "./pdfSearch";
 
 export type NativePdfPageInfo = {
   width: number;
@@ -33,7 +34,13 @@ export type NativePdfLink = {
 };
 
 const pageImages = new PdfResourceCache<Blob>((image) => image.size, 48 * 1024 * 1024, 48);
-const pageText = new PdfResourceCache<string>((text) => text.length * 2, 8 * 1024 * 1024, 64);
+type TextPage = { words: NativePdfWord[]; links: NativePdfLink[]; cost: number };
+const pageText = new PdfResourceCache<TextPage>((page) => page.cost, 8 * 1024 * 1024, 64);
+
+export function clearNativePageCaches() {
+  pageText.clear();
+  pageImages.clear();
+}
 
 export type MacPdfEngine = "pdfkit" | "pdfkit-png" | "pdfjs";
 
@@ -130,13 +137,34 @@ export function renderNativePdfPage(
   }, request);
 }
 
-export function loadNativePdfPageText(sessionId: string, pageNumber: number, request?: PdfRequest): Promise<string> {
-  return pageText.get(`${sessionId}:${pageNumber}`,
-    () => invoke<string>("native_pdf_page_text", { sessionId, pageNumber }), request);
+export function loadNativePdfPageText(
+  sessionId: string, pageNumber: number, page: NativePdfPageInfo, pageCount: number, request?: PdfRequest
+) {
+  return pageText.get(`${sessionId}:${pageNumber}`, async () => {
+    const data = await invoke<ArrayBuffer>("native_pdf_page_text", { sessionId, pageNumber });
+    const { words, links } = decodeNativeWords(data, page);
+    const valid = links.map((link) => decodeNativePdfLink(link, pageCount))
+      .filter((link): link is NativePdfLink => link !== undefined);
+    return { words, links: valid, cost: data.byteLength * 2 + words.length * 80 };
+  }, request);
 }
 
-export function findInNativePdfText(sessionId: string, query: string): Promise<PdfSearchTarget[]> {
-  return invoke<PdfSearchTarget[]>("native_pdf_search", { sessionId, query });
+export async function findInNativePdfText(
+  sessionId: string, query: string, pageCount: number, cancelled: () => boolean, progress: (count: number) => void
+): Promise<PdfSearchResults> {
+  const counts: number[] = [];
+  let total = 0;
+  while (counts.length < pageCount && !cancelled()) {
+    const block = await invoke<number[]>("native_pdf_search", { sessionId, query, start: counts.length });
+    if (cancelled() || !block.length) break;
+    for (const count of block) {
+      if (counts.length === pageCount) break;
+      counts.push(count);
+      total += count;
+    }
+    if (counts.length < pageCount) progress(total);
+  }
+  return pageSearchResults(counts);
 }
 
 export function normalizeNativePdfPixelWidth(pixelWidth: number): number {

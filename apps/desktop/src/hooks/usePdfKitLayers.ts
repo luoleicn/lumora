@@ -15,11 +15,12 @@ export function usePdfKitLayers(
   sessionId: string | undefined,
   scrollRef: RefObject<HTMLDivElement | null>,
   settled: (index: number) => void,
-  onFailure: () => void
+  onFailure: () => void,
+  layoutKey?: object
 ) {
-  const update = useRef<() => void>(undefined);
+  const update = useRef<(mode?: "scroll") => void>(undefined);
   const callbacks = useRef({ settled, onFailure });
-  const sync = useCallback(() => update.current?.(), []);
+  const sync = useCallback((mode?: "scroll") => update.current?.(mode), []);
 
   useLayoutEffect(() => {
     callbacks.current = { settled, onFailure };
@@ -35,6 +36,9 @@ export function usePdfKitLayers(
     const completed = new WeakMap<HTMLElement, { pixels: number; notify: typeof settled }>();
     let deferred = false;
     let revision = 0;
+    let scrollSequence = 0;
+    let scrollFrame: number | undefined;
+    let origin = { x: 0, y: 0 };
     let last = "";
     let disposed = false;
     let failed = false;
@@ -74,9 +78,13 @@ export function usePdfKitLayers(
         number: Number(element.dataset.pdfSurface), pixels: Number(element.dataset.pixels), rect: rect(element)
       }));
       const geometry = { innerWidth: window.innerWidth, innerHeight: window.innerHeight, clip, pages };
-      const key = JSON.stringify(geometry);
+      const offset = { x: scroll.scrollLeft, y: scroll.scrollTop };
+      const key = JSON.stringify([geometry, offset]);
       if (key === last) return;
       last = key;
+      origin = offset;
+      if (scrollFrame !== undefined) cancelAnimationFrame(scrollFrame);
+      scrollFrame = undefined;
       const frame = { ...geometry, owner, revision: ++revision, detach: false };
       void invoke<number>("pdfkit_layout", { frame }).then((mask) => {
         if (disposed || failed || mask === -2) return;
@@ -125,7 +133,26 @@ export function usePdfKitLayers(
       }).catch(fail);
     };
 
-    update.current = send;
+    update.current = (mode) => {
+      if (mode !== "scroll" || !revision) return send();
+      if (scrollFrame !== undefined || disposed || failed) return;
+      scrollFrame = requestAnimationFrame(() => {
+        scrollFrame = undefined;
+        const base = revision;
+        const sequence = ++scrollSequence;
+        void invoke<number>("pdfkit_scroll", {
+          owner, base, sequence, dx: scroll.scrollLeft - origin.x, dy: scroll.scrollTop - origin.y
+        }).then((status) => {
+          if (disposed || failed || base !== revision || sequence !== scrollSequence) return;
+          if (status < 0) fail(Error("Cannot scroll PDF layers"));
+          if (status === 0) {
+            // The geometry IPC can arrive after the first offset on a new layout.
+            last = "";
+            send();
+          }
+        }).catch(fail);
+      });
+    };
     const resize = new ResizeObserver(send);
     resize.observe(scroll);
     window.addEventListener("resize", send);
@@ -133,6 +160,7 @@ export function usePdfKitLayers(
       if (disposed) return;
       disposed = true;
       update.current = undefined;
+      if (scrollFrame !== undefined) cancelAnimationFrame(scrollFrame);
       resize.disconnect();
       window.removeEventListener("resize", send);
       if (root.dataset.pdfUnderlay === String(owner)) delete root.dataset.pdfUnderlay;
@@ -147,6 +175,6 @@ export function usePdfKitLayers(
     };
   }, [sessionId, scrollRef]);
 
-  useLayoutEffect(sync);
+  useLayoutEffect(sync, [sync, sessionId, layoutKey]);
   return sync;
 }

@@ -12,7 +12,9 @@ export function usePdfRenderWindow(
   indexes: number[],
   visible: PdfPageRange,
   width: number,
-  pixelRatio: number
+  pixelRatio: number,
+  order: number[],
+  fast: boolean
 ) {
   const generation = useMemo(() => ({}), [document, width, pixelRatio]);
   const [progress, setProgress] = useState({ generation, started: new Set<number>(), done: new Set<number>() });
@@ -21,30 +23,20 @@ export function usePdfRenderWindow(
   // Pause new prefetches on fast page crossings, not on each scroll event.
   useEffect(() => {
     if (!document || visible === stableRange) return;
-    const timer = window.setTimeout(() => setStableRange(visible), prefetchDelayMs);
+    const timer = window.setTimeout(() => setStableRange(visible), fast ? 135 : prefetchDelayMs);
     return () => window.clearTimeout(timer);
-  }, [document, visible, stableRange]);
+  }, [document, visible, stableRange, fast]);
 
   const pages = useMemo(() => {
     if (!document) return indexes;
     const current = progress.generation === generation ? progress : undefined;
-    let prefetch = visible === stableRange;
-    let nearest: number | undefined;
-    let distance = Infinity;
-    for (const index of indexes) {
-      const gap = Math.max(visible.start - index, index - visible.end, 0);
-      if (!gap || current?.started.has(index)) {
-        if (!current?.done.has(index)) prefetch = false;
-      } else if (gap <= distance) {
-        // Prefer the next page over the previous one at equal distance.
-        nearest = index;
-        distance = gap;
-      }
-    }
+    const prefetch = visible === stableRange && indexes.every((index) =>
+      (!current?.started.has(index) && (index < visible.start || index > visible.end)) || current?.done.has(index));
+    const nearest = prefetch ? order.find((index) => !current?.started.has(index)) : undefined;
     return indexes.filter((index) => current?.started.has(index)
       || (index >= visible.start && index <= visible.end)
-      || (prefetch && index === nearest));
-  }, [document, indexes, visible, stableRange, generation, progress]);
+      || index === nearest);
+  }, [document, indexes, visible, stableRange, generation, progress, order]);
 
   useLayoutEffect(() => {
     if (!document) return;

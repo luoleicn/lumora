@@ -1,21 +1,13 @@
-import { memo, useEffect, useMemo, useRef, useState } from "react";
+import { memo, useEffect, useMemo, useRef, useState, type PointerEvent } from "react";
 import {
   loadNativePdfPageText,
-  type NativePdfLink,
+  type NativePdfInternalLinkTarget,
   type NativePdfPageInfo
 } from "../lib/nativePdfRenderer";
+import { wordEdge } from "../lib/pdfWordSelection";
 import { nativeFindBoxes } from "../lib/pdfSearch";
 import { detectTextUrlLinks } from "../lib/pdfTextLinks";
-import { hasXmlParseError, stripNonXmlCharacters } from "../lib/pdfTextXml";
-
-type NativePdfWord = {
-  key: string;
-  text: string;
-  left: number;
-  top: number;
-  width: number;
-  height: number;
-};
+import { NativePdfLinkLayer } from "./NativePdfLinkLayer";
 
 type NativePdfTextLayerProps = {
   sessionId: string;
@@ -25,7 +17,9 @@ type NativePdfTextLayerProps = {
   visible: boolean;
   findQuery?: string;
   activeMatch?: number;
-  onTextLinks?: (pageNumber: number, links: NativePdfLink[]) => void;
+  pageCount: number;
+  onInternalLink: (target: NativePdfInternalLinkTarget) => void;
+  onExternalLink: (url: string) => void;
 };
 
 export const NativePdfTextLayer = memo(function NativePdfTextLayer({
@@ -36,105 +30,89 @@ export const NativePdfTextLayer = memo(function NativePdfTextLayer({
   visible,
   findQuery,
   activeMatch,
-  onTextLinks
+  pageCount,
+  onInternalLink,
+  onExternalLink
 }: NativePdfTextLayerProps) {
-  const [markup, setMarkup] = useState<string>();
-  const onTextLinksRef = useRef(onTextLinks);
-
-  useEffect(() => {
-    onTextLinksRef.current = onTextLinks;
-  }, [onTextLinks]);
-
+  const [content, setContent] = useState<Awaited<ReturnType<typeof loadNativePdfPageText>>>();
   useEffect(() => {
     const controller = new AbortController();
     const { signal } = controller;
-    void loadNativePdfPageText(sessionId, pageNumber, { visible, signal }).then((value) => {
-      if (!signal.aborted) setMarkup(value);
-    }).catch(() => {
-      if (!signal.aborted) setMarkup("");
+    void loadNativePdfPageText(sessionId, pageNumber, page, pageCount, { visible, signal }).then((value) => {
+      if (!signal.aborted) setContent(value);
+    }).catch((error) => {
+      if (!signal.aborted) console.warn("Failed to load PDF text", error);
     });
     return () => controller.abort();
-  }, [pageNumber, sessionId, visible]);
+  }, [pageNumber, sessionId, page, pageCount, visible]);
 
-  const words = useMemo(
-    () => parseNativePdfWords(markup, page),
-    [markup, page]
-  );
+  const boxes = useMemo(() => nativeFindBoxes(content?.words ?? [], findQuery ?? ""), [content, findQuery]);
+  const links = useMemo(() => {
+    if (!content) return page.links;
+    const annotated = content.links.length ? content.links : page.links;
+    const detected = detectTextUrlLinks(content.words.map((word) => ({
+      text: word.text, x: word.left / 100, y: word.top / 100,
+      width: word.width / 100, height: word.height / 100
+    })), annotated);
+    return detected.length ? [...annotated, ...detected] : annotated;
+  }, [content, page]);
 
-  const boxes = useMemo(() => nativeFindBoxes(words, findQuery ?? ""), [words, findQuery]);
+  const drag = useRef<{ span: HTMLElement; x: number; pointer: number }>(undefined);
+  function startSelection(event: PointerEvent<HTMLDivElement>) {
+    const span = event.target instanceof HTMLElement ? event.target.closest<HTMLElement>("[data-pdf-word]") : null;
+    drag.current = span && event.button === 0 && !event.shiftKey
+      ? { span, x: event.clientX, pointer: event.pointerId } : undefined;
+  }
 
-  // Reported from the text layer because the word boxes are the only place a
-  // URL printed as plain text (no annotation) can be recovered from.
-  useEffect(() => {
-    if (markup === undefined) {
-      return;
-    }
-    onTextLinksRef.current?.(pageNumber, detectTextUrlLinks(
-      words.map((word) => ({
-        text: word.text,
-        x: word.left / 100,
-        y: word.top / 100,
-        width: word.width / 100,
-        height: word.height / 100
-      })),
-      page.links
-    ));
-  }, [markup, page.links, pageNumber, words]);
+  function finishSelection(event: PointerEvent<HTMLDivElement>) {
+    const from = drag.current;
+    drag.current = undefined;
+    const layer = event.currentTarget;
+    if (!content || !from || event.pointerId !== from.pointer || event.target !== layer ||
+        Math.abs(from.x - event.clientX) < 3) return;
+    const bounds = layer.getBoundingClientRect();
+    const end = wordEdge(content.words, Number(from.span.dataset.pdfWord),
+      (event.clientX - bounds.left) * 100 / bounds.width, (event.clientY - bounds.top) * 100 / bounds.height);
+    if (!end) return;
+    // Run before PdfReader's own pointer-up timer reads the annotation quote.
+    window.setTimeout(() => {
+      const selection = window.getSelection();
+      if (!selection?.anchorNode || !from.span.contains(selection.anchorNode) || !layer.isConnected) return;
+      const node = layer.querySelector('[data-pdf-word="' + end.index + '"]')?.firstChild;
+      if (node?.nodeType === Node.TEXT_NODE) selection.extend(node, end.after ? node.textContent!.length : 0);
+    }, 0);
+  }
+
+  // Changing the active match should only reconcile highlight rectangles.
+  const spans = useMemo(() => content?.words.map((word, index) => (
+    <span
+      key={index}
+      data-pdf-word={index}
+      style={{
+        left: `${word.left.toFixed(3)}%`,
+        top: `${word.top.toFixed(3)}%`,
+        width: `${word.width.toFixed(3)}%`,
+        height: `${word.height.toFixed(3)}%`,
+        fontSize: `${Math.max(1, word.height * cssHeight / 100).toFixed(2)}px`
+      }}
+    >
+      {word.text}{" "}
+    </span>
+  )), [content, cssHeight]);
 
   return (
-    <div className="react-pdf__Page__textContent native-pdf-text-layer">
-      {boxes.map(({ matchIndex, left, top, width, height }, i) => (
-        <span key={`find-${i}`} aria-hidden
-          className={matchIndex === activeMatch ? "search-highlight-rect active" : "search-highlight-rect"}
-          style={{ left: `${left}%`, top: `${top}%`, width: `${width}%`, height: `${height}%` }}
-        />
-      ))}
-      {words.map((word) => (
-        <span
-          key={word.key}
-          style={{
-            left: `${word.left.toFixed(3)}%`,
-            top: `${word.top.toFixed(3)}%`,
-            width: `${word.width.toFixed(3)}%`,
-            height: `${word.height.toFixed(3)}%`,
-            fontSize: `${Math.max(1, word.height * cssHeight / 100).toFixed(2)}px`
-          }}
-        >
-          {word.text}{" "}
-        </span>
-      ))}
-    </div>
+    <>
+      <div className="react-pdf__Page__textContent native-pdf-text-layer"
+        onPointerDown={startSelection} onPointerUp={finishSelection} onPointerCancel={() => { drag.current = undefined; }}>
+        {boxes.map(({ matchIndex, left, top, width, height }, i) => (
+          <span key={`find-${i}`} aria-hidden
+            className={matchIndex === activeMatch ? "search-highlight-rect active" : "search-highlight-rect"}
+            style={{ left: `${left}%`, top: `${top}%`, width: `${width}%`, height: `${height}%` }}
+          />
+        ))}
+        {spans}
+      </div>
+      <NativePdfLinkLayer links={links} onInternalLink={onInternalLink} onExternalLink={onExternalLink} />
+    </>
   );
 });
-
-function parseNativePdfWords(markup: string | undefined, page: NativePdfPageInfo): NativePdfWord[] {
-  if (!markup || page.width <= 0 || page.height <= 0) {
-    return [];
-  }
-  const document = new DOMParser().parseFromString(
-    stripNonXmlCharacters(markup),
-    "application/xhtml+xml"
-  );
-  if (hasXmlParseError(document)) {
-    // The tree still holds whatever parsed before the error, so a truncated
-    // layer would otherwise pass unnoticed as "this page has less text".
-    console.error("Native PDF text layer XML is malformed; the page text is incomplete.");
-  }
-  return Array.from(document.querySelectorAll("word")).slice(0, 5000).flatMap((element, index) => {
-    const xMin = Number.parseFloat(element.getAttribute("xMin") ?? "");
-    const yMin = Number.parseFloat(element.getAttribute("yMin") ?? "");
-    const xMax = Number.parseFloat(element.getAttribute("xMax") ?? "");
-    const yMax = Number.parseFloat(element.getAttribute("yMax") ?? "");
-    if (![xMin, yMin, xMax, yMax].every(Number.isFinite) || xMax <= xMin || yMax <= yMin) {
-      return [];
-    }
-    return [{
-      key: `${index}-${xMin.toFixed(2)}-${yMin.toFixed(2)}`,
-      text: element.textContent ?? "",
-      left: xMin / page.width * 100,
-      top: yMin / page.height * 100,
-      width: (xMax - xMin) / page.width * 100,
-      height: (yMax - yMin) / page.height * 100
-    }];
-  });
-}

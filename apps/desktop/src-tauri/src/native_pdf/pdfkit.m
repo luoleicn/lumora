@@ -2,15 +2,26 @@
 // selection, overlays and navigation. No PDFView or NSImage is created here.
 #import <PDFKit/PDFKit.h>
 #import <IOSurface/IOSurface.h>
+#import <sys/clonefile.h>
 
 @interface LumoraPDF : NSObject
 @property(nonatomic, strong) NSData *source;
+@property(nonatomic, strong) NSURL *snapshot;
+@property(nonatomic, strong) NSCache<NSNumber *, NSString *> *pageStrings;
 @property(nonatomic, strong) PDFDocument *document;
 @property(nonatomic, strong) PDFDocument *textDocument;
 @property(nonatomic, strong) NSData *metadata;
 @property(nonatomic) NSUInteger readers;
+@property(nonatomic) NSUInteger pageCount;
 @end
 @implementation LumoraPDF
+- (PDFDocument *)newDocument {
+    return self.snapshot ? [[PDFDocument alloc] initWithURL:self.snapshot]
+                         : [[PDFDocument alloc] initWithData:self.source];
+}
+- (void)dealloc {
+    if (_snapshot) [NSFileManager.defaultManager removeItemAtURL:_snapshot error:nil];
+}
 @end
 
 // The transformed crop box is the same coordinate system drawWithBox uses.
@@ -62,32 +73,40 @@ static NSDictionary *linkTarget(PDFDocument *document, PDFAnnotation *link) {
     return result;
 }
 
+// Read only the page tree here. Exact crop sizes keep restoration and
+// mixed-orientation jumps stable. PDFPage and its annotations stay lazy.
 static NSData *describe(PDFDocument *document) {
     NSUInteger count = document.pageCount;
-    if (document.isLocked || !count || count > 100000) return nil;
+    CGPDFDocumentRef ref = document.documentRef;
+    if (!ref || document.isLocked || !count || count > 100000) return nil;
     NSMutableArray *pages = [NSMutableArray arrayWithCapacity:count];
-    NSUInteger remaining = 50000;
-    for (NSUInteger index = 0; index < count; index++) @autoreleasepool {
-        PDFPage *page = [document pageAtIndex:index];
+    for (NSUInteger i = 1; i <= count; i++) @autoreleasepool {
+        CGPDFPageRef page = CGPDFDocumentGetPage(ref, i);
         if (!page) return nil;
-        Geometry g = geometry(page);
-        CGFloat w = g.size.width, h = g.size.height;
+        CGRect crop = CGRectIntersection(CGPDFPageGetBoxRect(page, kCGPDFCropBox),
+                                         CGPDFPageGetBoxRect(page, kCGPDFMediaBox));
+        BOOL swap = CGPDFPageGetRotationAngle(page) % 180 != 0;
+        CGFloat w = swap ? crop.size.height : crop.size.width;
+        CGFloat h = swap ? crop.size.width : crop.size.height;
         if (!isfinite(w) || !isfinite(h) || w <= 0 || h <= 0) return nil;
-        NSMutableArray *links = [NSMutableArray array];
-        for (PDFAnnotation *annotation in page.annotations) {
-            if (!remaining || links.count >= 2000) break;
-            if (!annotation.shouldDisplay) continue;
-            NSDictionary *target = linkTarget(document, annotation);
-            if (!target) continue;
-            CGRect r = displayRect(g, annotation.bounds);
-            if (CGRectIsEmpty(r)) continue;
-            [links addObject:@{ @"x": @(r.origin.x / w), @"y": @(r.origin.y / h),
-                @"width": @(r.size.width / w), @"height": @(r.size.height / h), @"target": target }];
-            remaining--;
-        }
-        [pages addObject:@{ @"width": @(w), @"height": @(h), @"links": links }];
+        [pages addObject:@{ @"width": @(w), @"height": @(h) }];
     }
     return [NSJSONSerialization dataWithJSONObject:pages options:0 error:nil];
+}
+
+static NSData *linksForPage(PDFPage *page, Geometry g) {
+    NSMutableArray *links = [NSMutableArray array];
+    for (PDFAnnotation *annotation in page.annotations) {
+        if (links.count >= 2000) break;
+        if (!annotation.shouldDisplay) continue;
+        NSDictionary *target = linkTarget(page.document, annotation);
+        if (!target) continue;
+        CGRect r = displayRect(g, annotation.bounds);
+        if (CGRectIsEmpty(r)) continue;
+        [links addObject:@{ @"x": @(r.origin.x / g.size.width), @"y": @(r.origin.y / g.size.height),
+            @"width": @(r.size.width / g.size.width), @"height": @(r.size.height / g.size.height), @"target": target }];
+    }
+    return links.count ? [NSJSONSerialization dataWithJSONObject:links options:0 error:nil] : [NSData data];
 }
 
 // Both presentation paths use identical page geometry, clipping and colour.
@@ -166,14 +185,14 @@ static IOSurfaceRef renderSurface(PDFPage *page, size_t width) {
     return complete ? surface : NULL;
 }
 
-// Emit the same word geometry contract as Poppler. Split on whitespace only,
-// preserving CJK runs, URLs and punctuation for the shared search/highlight code.
-static NSData *words(PDFPage *page) {
-    NSString *text = page.string ?: @"";
+// LPW1 is shared with the Poppler adapter (words.rs). Scalar fields are
+// little endian on supported Macs. Append only the links on this page.
+static NSData *words(PDFPage *page, NSString *text) {
     Geometry g = geometry(page);
-    NSMutableString *xml = [NSMutableString stringWithString:@"<page>"];
+    NSData *links = linksForPage(page, g);
+    NSMutableData *output = [NSMutableData dataWithLength:12];
     NSCharacterSet *space = NSCharacterSet.whitespaceAndNewlineCharacterSet;
-    NSUInteger count = 0;
+    uint32_t count = 0;
     for (NSUInteger i = 0; i < text.length && count < 5000;) {
         if ([space characterIsMember:[text characterAtIndex:i]]) { i++; continue; }
         NSUInteger start = i;
@@ -181,33 +200,66 @@ static NSData *words(PDFPage *page) {
         NSRange range = NSMakeRange(start, i - start);
         CGRect r = displayRect(g, [[page selectionForRange:range] boundsForPage:page]);
         if (CGRectIsEmpty(r)) continue;
-        NSString *value = [[[[text substringWithRange:range]
-            stringByReplacingOccurrencesOfString:@"&" withString:@"&amp;"]
-            stringByReplacingOccurrencesOfString:@"<" withString:@"&lt;"]
-            stringByReplacingOccurrencesOfString:@">" withString:@"&gt;"];
-        [xml appendFormat:@"<word xMin=\"%.3f\" yMin=\"%.3f\" xMax=\"%.3f\" yMax=\"%.3f\">%@</word>",
-            CGRectGetMinX(r), CGRectGetMinY(r), CGRectGetMaxX(r), CGRectGetMaxY(r), value];
+        NSData *utf8 = [[text substringWithRange:range] dataUsingEncoding:NSUTF8StringEncoding];
+        if (!utf8.length || utf8.length > UINT32_MAX) continue;
+        float rect[] = { CGRectGetMinX(r), CGRectGetMinY(r), CGRectGetMaxX(r), CGRectGetMaxY(r) };
+        uint32_t length = (uint32_t)utf8.length;
+        [output appendBytes:rect length:sizeof(rect)];
+        [output appendBytes:&length length:sizeof(length)];
+        [output appendData:utf8];
         count++;
     }
-    [xml appendString:@"</page>"];
-    return [xml dataUsingEncoding:NSUTF8StringEncoding];
+    uint32_t header[] = { 0x3157504c, count, (uint32_t)links.length };
+    [output replaceBytesInRange:NSMakeRange(0, sizeof(header)) withBytes:header];
+    if (links) [output appendData:links];
+    return output;
 }
 
-static NSData *fullText(NSData *source) {
-    PDFDocument *document = [[PDFDocument alloc] initWithData:source];
-    if (!document.pageCount) return nil;
-    NSMutableString *text = [NSMutableString string];
-    for (NSUInteger i = 0; i < document.pageCount; i++) @autoreleasepool {
-        if (i) [text appendString:@"\f"];
-        NSString *value = [document pageAtIndex:i].string ?: @"";
-        [text appendString:[value stringByReplacingOccurrencesOfString:@"\f" withString:@" "]];
+// Page selection and search serialize access to one text document. The
+// drawing document never waits for a search. Bound PDFKit's parsed-page
+// retention by releasing the text document between search chunks.
+static NSString *pageString(LumoraPDF *session, NSUInteger index) {
+    NSString *text = [session.pageStrings objectForKey:@(index)];
+    if (!text) {
+        if (!session.textDocument) session.textDocument = [session newDocument];
+        PDFPage *page = [session.textDocument pageAtIndex:index];
+        if (!page) return nil;
+        text = page.string ?: @"";
+        [session.pageStrings setObject:text forKey:@(index) cost:text.length * 2];
     }
+    return text;
+}
+
+static NSData *searchBlock(LumoraPDF *session, NSUInteger first) {
+    NSUInteger end = MIN(session.pageCount, first + 64);
+    if (first >= end) return nil;
+    NSMutableString *text = [NSMutableString string];
+    for (NSUInteger i = first; i < end; i++) @autoreleasepool {
+        @synchronized (session) {
+            NSString *value = pageString(session, i);
+            if (!value) return nil;
+            if (i > first) [text appendString:@"\f"];
+            [text appendString:[value stringByReplacingOccurrencesOfString:@"\f" withString:@" "]];
+        }
+    }
+    @synchronized (session) { session.textDocument = nil; }
     return [text dataUsingEncoding:NSUTF8StringEncoding];
 }
 
-// Sessions are shared by digest. Never hold the registry lock while working
+// Sessions are shared by immutable version. Never hold the registry lock while working
 // on a document. Keep text extraction independent of visible raster work.
 static NSMutableDictionary<NSString *, LumoraPDF *> *sessions;
+void lumora_pdfkit_trim_text(void) {
+    @autoreleasepool {
+        NSArray *open;
+        @synchronized (LumoraPDF.class) { open = sessions.allValues; }
+        for (LumoraPDF *session in open) @synchronized (session) {
+            [session.pageStrings removeAllObjects];
+            session.textDocument = nil;
+        }
+    }
+}
+
 // Returns a retained image to the Rust worker. The main thread never waits
 // for document access, even while a different tab is extracting its text.
 IOSurfaceRef lumora_pdfkit_surface(const char *key, uint32_t number, uint32_t width) {
@@ -228,6 +280,8 @@ IOSurfaceRef lumora_pdfkit_surface(const char *key, uint32_t number, uint32_t wi
 
 static NSData *request(NSString *key, NSString *operation, const uint8_t *input,
                        size_t length, uint32_t number, uint32_t width) {
+    BOOL path = [operation isEqual:@"path"];
+    BOOL opening = path || [operation isEqual:@"open"];
     LumoraPDF *session;
     @synchronized (LumoraPDF.class) {
         if (!sessions) sessions = [NSMutableDictionary dictionary];
@@ -236,16 +290,42 @@ static NSData *request(NSString *key, NSString *operation, const uint8_t *input,
             if (session && --session.readers == 0) [sessions removeObjectForKey:key];
             return [NSData data];
         }
-        if (session && [operation isEqual:@"open"]) {
+        if (session && opening) {
             session.readers++;
             return session.metadata;
         }
     }
-    if ([operation isEqual:@"open"]) {
+    if (opening) {
+        static dispatch_once_t once;
+        dispatch_once(&once, ^{
+            // The app can quit without React unmounting the open readers.
+            atexit_b(^{
+                @autoreleasepool {
+                    @synchronized (LumoraPDF.class) { [sessions removeAllObjects]; }
+                }
+            });
+        });
         LumoraPDF *fresh = [LumoraPDF new];
-        fresh.source = [NSData dataWithBytes:input length:length];
-        fresh.document = [[PDFDocument alloc] initWithData:fresh.source];
+        if (path) {
+            NSString *name = [[NSString alloc] initWithBytes:input length:length encoding:NSUTF8StringEncoding];
+            if (!name.length) return nil;
+            NSURL *original = [NSURL fileURLWithPath:name];
+            NSString *temp = [NSTemporaryDirectory() stringByAppendingPathComponent:NSUUID.UUID.UUIDString];
+            NSURL *snapshot = [NSURL fileURLWithPath:temp];
+            // APFS clones are copy-on-write. A private file keeps all
+            // readers consistent even when sync replaces the original.
+            if (clonefile(original.fileSystemRepresentation, snapshot.fileSystemRepresentation, CLONE_NOFOLLOW) != 0 &&
+                ![NSFileManager.defaultManager copyItemAtURL:original toURL:snapshot error:nil]) return nil;
+            fresh.snapshot = snapshot;
+        } else {
+            fresh.source = [NSData dataWithBytes:input length:length];
+        }
+        fresh.pageStrings = [NSCache new];
+        fresh.pageStrings.totalCostLimit = 2 * 1024 * 1024;
+        fresh.pageStrings.countLimit = 128;
+        fresh.document = [fresh newDocument];
         fresh.metadata = describe(fresh.document);
+        fresh.pageCount = fresh.document.pageCount;
         if (!fresh.metadata) return nil;
         @synchronized (LumoraPDF.class) {
             session = sessions[key] ?: fresh;
@@ -255,13 +335,13 @@ static NSData *request(NSString *key, NSString *operation, const uint8_t *input,
         return session.metadata;
     }
     if (!session) return nil;
-    if ([operation isEqual:@"search"]) return fullText(session.source);
+    if ([operation isEqual:@"search"]) return searchBlock(session, number);
     if (!number) return nil;
     if ([operation isEqual:@"text"]) {
         @synchronized (session) {
-            if (!session.textDocument) session.textDocument = [[PDFDocument alloc] initWithData:session.source];
+            if (!session.textDocument) session.textDocument = [session newDocument];
             PDFPage *page = [session.textDocument pageAtIndex:number - 1];
-            return page ? words(page) : nil;
+            return page ? words(page, pageString(session, number - 1)) : nil;
         }
     }
     if ([operation isEqual:@"render"]) {

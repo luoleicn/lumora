@@ -110,6 +110,8 @@ it("paints visible pages first, bounds prefetch, and drops stale work on jumps a
   finish(6);
   expect(mounted()).toEqual([6]);
   act(() => vi.advanceTimersByTime(80));
+  expect(mounted()).toEqual([6]);
+  act(() => vi.advanceTimersByTime(60));
   expect(mounted()).toEqual([6, 7]);
   act(() => pdf.pages.get(7)!.onRenderError!(new Error("broken page")));
   expect(mounted()).toEqual([5, 6, 7]);
@@ -173,7 +175,7 @@ it("keeps in-flight neighbours during a short scroll and defers prefetch across 
   expect(host.querySelector('[data-page="2"]')).toBe(second);
   finish(3);
   finish(2);
-  act(() => vi.advanceTimersByTime(70));
+  act(() => vi.advanceTimersByTime(130));
   expect(mounted()).toEqual([1, 2, 3]);
   act(() => vi.advanceTimersByTime(10));
   expect(mounted()).toEqual([1, 2, 3, 4]);
@@ -217,4 +219,62 @@ it("releases a PDFKit session when its open completes after switching back to PD
   await act(async () => resolve({ sessionId: "late", pages: [{ width: 600, height: 800, links: [] }] }));
   expect(native.invoke).toHaveBeenCalledWith("native_pdf_close", { sessionId: "late" });
   expect(host.querySelector(".reader")?.getAttribute("data-pdf-engine")).toBe("pdfjs");
+});
+
+it("flushes the find timer on Enter and shortens debounce after a completed search", async () => {
+  const nav = { current: null as import("./PdfReader").PdfSearchNavHandle | null };
+  const update = vi.fn();
+  const getPage = vi.fn(async () => ({ getTextContent: async () => ({ items: [{ str: "a b" }] }) }));
+  const document = { numPages: 1, getPage };
+  const find = (term: string) => act(() => root.render(
+    <PdfReader paper={paper} fileData={bytes} annotations={[]} onCreateAnnotation={vi.fn()}
+      onDeleteAnnotation={vi.fn()} pdfSearchQuery={term} onPdfSearchUpdate={update} searchNavRef={nav} />
+  ));
+  await act(async () => pdf.load!(document));
+  find("a");
+  expect(getPage).not.toHaveBeenCalled();
+  await act(async () => nav.current!.goToNextFindMatch());
+  expect(getPage).toHaveBeenCalledOnce();
+  expect(update).toHaveBeenLastCalledWith({ totalMatches: 1, activeMatchIndex: 0 });
+  find("b");
+  await act(async () => vi.advanceTimersByTimeAsync(12));
+  expect(update).toHaveBeenLastCalledWith({ totalMatches: 1, activeMatchIndex: -1 });
+  expect(getPage).toHaveBeenCalledOnce();
+});
+
+it("suspends prefetch under memory pressure and resumes when pressure clears", () => {
+  finish(1);
+  expect(mounted()).toEqual([1, 2]);
+  act(() => { window.dispatchEvent(new CustomEvent("lumora-pdf-memory-pressure", { detail: true })); });
+  expect(mounted()).toEqual([1]);
+  act(() => { window.dispatchEvent(new CustomEvent("lumora-pdf-memory-pressure", { detail: false })); });
+  expect(mounted()).toEqual([1, 2]);
+});
+
+it("keeps the reading position through suspension, app exit and reactivation", async () => {
+  vi.stubGlobal("isTauri", true);
+  const words = new Uint8Array(12);
+  words.set([0x4c, 0x50, 0x57, 0x31]);
+  native.invoke.mockImplementation(async (name) => {
+    if (name === "native_pdf_open_upload") return {
+      sessionId: "suspend", pages: Array.from({ length: 20 }, () => ({ width: 600, height: 800 }))
+    };
+    if (name === "pdfkit_layout") return 0xffffffff;
+    if (name === "pdfkit_paint") return true;
+    if (name === "native_pdf_page_text") return words.buffer;
+    return undefined;
+  });
+  await act(async () => native.view!({ payload: "pdfkit" }));
+  await act(async () => vi.advanceTimersByTimeAsync(100));
+  scroll.scrollTop = 4220;
+  act(() => { scroll.dispatchEvent(new Event("scroll")); });
+  await act(async () => vi.advanceTimersByTimeAsync(210));
+  show(false);
+  expect(native.invoke).toHaveBeenCalledWith("native_pdf_close", { sessionId: "suspend" });
+  scroll.scrollTop = 0;
+  act(() => { window.dispatchEvent(new Event("lumora-browser-prepare-app-exit")); });
+  expect(save).toHaveBeenLastCalledWith(expect.objectContaining({ scrollTop: 4220 }));
+  await act(async () => { show(); });
+  await act(async () => vi.advanceTimersByTimeAsync(40));
+  expect(scroll.scrollTo).toHaveBeenLastCalledWith({ top: 4220, behavior: "auto" });
 });

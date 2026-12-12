@@ -3218,6 +3218,7 @@ dependencies = [
  "objc2-web-kit",
  "percent-encoding",
  "png 0.18.1",
+ "quick-xml",
  "regex",
  "reqwest",
  "rusqlite",

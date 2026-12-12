@@ -34,7 +34,10 @@ await build({
 const config = {
   identifier: "com.lumora.pdfkit-benchmark",
   build: { frontendDist: outDir, beforeBuildCommand: null },
-  app: { windows: [{ title: "Lumora PDF comparison", width: 856, height: 700, resizable: false }] }
+  app: { windows: [{
+    title: "Lumora PDF comparison", width: 856, height: 700, resizable: false,
+    alwaysOnTop: process.argv.includes("--keep-visible")
+  }] }
 };
 execFileSync(resolve(desktop, "../../node_modules/.bin/tauri"),
   ["build", "--no-bundle", "--config", JSON.stringify(config)], { cwd: desktop, stdio: "inherit" });

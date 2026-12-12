@@ -67,3 +67,14 @@ describe("PDF rendering work and cache", () => {
     await expect(images.get("a", async () => "new")).resolves.toBe("new");
   });
 });
+
+it("does not repopulate a cleared cache with an in-flight page", async () => {
+  const pages = new PdfResourceCache<string>((text) => text.length, 100, 3);
+  let complete!: (s: string) => void;
+  const first = pages.get("page", () => new Promise((resolve) => { complete = resolve; }));
+  await Promise.resolve();
+  pages.clear();
+  complete("old");
+  expect(await first).toBe("old");
+  expect(await pages.get("page", async () => "fresh")).toBe("fresh");
+});
