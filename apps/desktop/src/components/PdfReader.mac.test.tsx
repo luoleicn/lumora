@@ -1,0 +1,180 @@
+// @vitest-environment jsdom
+import { act } from "react";
+import { createRoot, type Root } from "react-dom/client";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import type { Paper } from "@lumora/shared";
+import type { PageProps } from "react-pdf";
+
+const pdf = vi.hoisted(() => ({
+  load: undefined as undefined | ((document: { numPages: number }) => void),
+  pages: new Map<number, PageProps>()
+}));
+
+vi.mock("@tauri-apps/api/event", () => ({ listen: async () => () => {} }));
+vi.mock("react-pdf", () => ({
+  pdfjs: { GlobalWorkerOptions: {} },
+  Document: ({ children, onLoadSuccess }: { children: React.ReactNode; onLoadSuccess: typeof pdf.load }) => {
+    pdf.load = onLoadSuccess;
+    return children;
+  },
+  Page: (props: PageProps) => {
+    if (props.renderTextLayer) pdf.pages.set(props.pageNumber!, props);
+    return <canvas data-page={props.pageNumber} data-width={props.width} />;
+  }
+}));
+
+let root: Root;
+let host: HTMLDivElement;
+let scroll: HTMLElement;
+let list: HTMLElement;
+let PdfReader: typeof import("./PdfReader").PdfReader;
+const bytes = new Uint8Array(32);
+const paper = { id: "paper", title: "Paper" } as Paper;
+const save = vi.fn();
+
+function show(active = true) {
+  act(() => root.render(
+    <PdfReader paper={paper} fileData={bytes} annotations={[]} active={active}
+      onCreateAnnotation={vi.fn()} onDeleteAnnotation={vi.fn()} onViewStateChange={save} />
+  ));
+}
+
+function gesture(type: string, scale: number) {
+  const event = Object.assign(new Event(type, { cancelable: true }), { scale, clientX: 310, clientY: 360 });
+  act(() => { scroll.dispatchEvent(event); });
+  expect(event.defaultPrevented).toBe(true);
+}
+
+function finish(pageNumber: number) {
+  act(() => pdf.pages.get(pageNumber)!.onRenderSuccess!({} as never));
+}
+
+function mounted() {
+  return Array.from(host.querySelectorAll("canvas"), (canvas) => Number(canvas.dataset.page));
+}
+
+beforeEach(async () => {
+  vi.useFakeTimers();
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  vi.stubGlobal("ResizeObserver", class { observe() {} disconnect() {} });
+  vi.stubGlobal("devicePixelRatio", 2);
+  vi.spyOn(navigator, "platform", "get").mockReturnValue("MacIntel");
+  vi.spyOn(HTMLElement.prototype, "clientWidth", "get").mockReturnValue(856);
+  vi.spyOn(HTMLElement.prototype, "clientHeight", "get").mockReturnValue(700);
+  vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockReturnValue(new DOMRect(0, 0, 856, 700));
+  ({ PdfReader } = await import("./PdfReader"));
+  host = document.createElement("div");
+  root = createRoot(host);
+  show();
+  scroll = host.querySelector(".pdf-scroll")!;
+  scroll.scrollTo = vi.fn();
+  scroll.scrollBy = vi.fn();
+  list = host.querySelector(".pdf-page-list")!;
+  await act(async () => pdf.load!({ numPages: 20 }));
+  act(() => vi.advanceTimersByTime(100));
+  save.mockClear();
+});
+
+afterEach(() => {
+  act(() => root.unmount());
+  pdf.pages.clear();
+  vi.useRealTimers();
+  vi.restoreAllMocks();
+  vi.unstubAllGlobals();
+});
+
+it("paints visible pages first, bounds prefetch, and drops stale work on jumps and tab switches", () => {
+  expect(mounted()).toEqual([1]);
+  finish(1);
+  expect(mounted()).toEqual([1, 2]);
+  const late = pdf.pages.get(2)!.onRenderSuccess!;
+  scroll.scrollTop = 5 * (800 * Math.SQRT2 + 18) + 25;
+  act(() => { scroll.dispatchEvent(new Event("scroll")); });
+  expect(mounted()).toEqual([6]);
+  act(() => late({} as never));
+  expect(mounted()).toEqual([6]);
+  finish(6);
+  expect(mounted()).toEqual([6]);
+  act(() => vi.advanceTimersByTime(80));
+  expect(mounted()).toEqual([6, 7]);
+  act(() => pdf.pages.get(7)!.onRenderError!(new Error("broken page")));
+  expect(mounted()).toEqual([5, 6, 7]);
+  show(false);
+  expect(mounted()).toEqual([]);
+  show();
+  expect(mounted()).toEqual([6]);
+});
+
+it("previews a WebKit pinch across all layers and swaps the Retina canvas only after paint", () => {
+  finish(1);
+  const first = host.querySelector("canvas");
+  expect(pdf.pages.get(1)?.devicePixelRatio).toBe(2);
+  gesture("gesturestart", 1);
+  gesture("gesturechange", 1.2);
+  act(() => vi.advanceTimersByTime(250));
+  gesture("gesturechange", 1.5);
+  expect(list.style.transform).toBe("scale(1.5)");
+  expect(list.style.transformOrigin).toBe("310px 360px");
+  expect(pdf.pages.get(1)?.width).toBe(800);
+  expect(save).not.toHaveBeenCalled();
+  gesture("gestureend", 1.5);
+  expect(list.style.transform).toBe("");
+  expect(scroll.scrollBy).toHaveBeenCalledWith({ left: -59, top: 180, behavior: "instant" });
+  expect(pdf.pages.get(1)).toMatchObject({ width: 1200, devicePixelRatio: 2, renderTextLayer: true, renderAnnotationLayer: true });
+  expect(host.querySelector(".mac-pdf-previous canvas")).toBe(first);
+  expect(host.querySelector(".mac-pdf-previous")?.getAttribute("aria-hidden")).toBe("true");
+  expect(mounted()).toEqual([1, 1]);
+  finish(1);
+  expect(host.querySelector(".mac-pdf-previous")).toBeNull();
+  expect(host.querySelector("canvas")).not.toBe(first);
+  expect(mounted()).toEqual([1, 2]);
+});
+
+it("coalesces ctrl-wheel bursts and ignores superseded renders when zoom reverses", () => {
+  finish(1);
+  const wheel = (factor: number) => act(() => {
+    scroll.dispatchEvent(new WheelEvent("wheel", { ctrlKey: true, deltaY: -Math.log(factor) / 0.002 }));
+  });
+  wheel(2);
+  wheel(1.25);
+  act(() => vi.advanceTimersByTime(159));
+  expect(pdf.pages.get(1)?.width).toBe(800);
+  act(() => vi.advanceTimersByTime(1));
+  expect(pdf.pages.get(1)?.width).toBe(2000);
+  const late = pdf.pages.get(1)!.onRenderSuccess!;
+  wheel(0.4);
+  act(() => vi.advanceTimersByTime(160));
+  act(() => late({} as never));
+  expect(mounted()).toEqual([1, 2]);
+  expect(pdf.pages.get(1)?.width).toBe(800);
+  expect(host.querySelector(".mac-pdf-previous")).toBeNull();
+});
+
+it("keeps in-flight neighbours during a short scroll and defers prefetch across page boundaries", () => {
+  finish(1);
+  const second = host.querySelector('[data-page="2"]');
+  scroll.scrollTop = 2 * (800 * Math.SQRT2 + 18) + 25;
+  act(() => { scroll.dispatchEvent(new Event("scroll")); });
+  expect(mounted()).toEqual([1, 2, 3]);
+  expect(host.querySelector('[data-page="2"]')).toBe(second);
+  finish(3);
+  finish(2);
+  act(() => vi.advanceTimersByTime(70));
+  expect(mounted()).toEqual([1, 2, 3]);
+  act(() => vi.advanceTimersByTime(10));
+  expect(mounted()).toEqual([1, 2, 3, 4]);
+});
+
+it("uses the viewport centre without gesture coordinates and ends a pinch on focus loss", () => {
+  finish(1);
+  gesture("gesturestart", 1);
+  act(() => {
+    scroll.dispatchEvent(Object.assign(new Event("gesturechange"), { scale: 1.25 }));
+    scroll.dispatchEvent(new WheelEvent("wheel", { ctrlKey: true, deltaY: -50 }));
+  });
+  expect(list.style.transformOrigin).toBe("428px 350px");
+  expect(list.style.transform).toBe("scale(1.25)");
+  act(() => { window.dispatchEvent(new Event("blur")); });
+  expect(list.style.transform).toBe("");
+  expect(pdf.pages.get(1)).toMatchObject({ width: 1000, devicePixelRatio: 2 });
+});

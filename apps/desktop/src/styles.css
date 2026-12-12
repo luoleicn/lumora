@@ -1647,6 +1647,26 @@ body.paper-pointer-dragging * {
   background: #ffffff;
 }
 
+.mac-pdf-page {
+  position: relative;
+  overflow: hidden;
+  background: #fff;
+}
+
+/* React-PDF sets an inline white background even while the new canvas is
+   hidden. Let the previous canvas show through until the new one paints. */
+.mac-pdf-page .react-pdf__Page {
+  background-color: transparent !important;
+}
+
+.mac-pdf-previous {
+  position: absolute;
+  top: 0;
+  left: 0;
+  transform-origin: 0 0;
+  pointer-events: none;
+}
+
 .native-pdf-page-image {
   position: absolute;
   z-index: 0;

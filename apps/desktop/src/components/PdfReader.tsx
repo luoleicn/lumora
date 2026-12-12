@@ -6,6 +6,8 @@ import type { PDFDocumentProxy } from "pdfjs-dist";
 import { Languages, MessageSquare, StickyNote, Trash2, X } from "lucide-react";
 import type { Annotation, FileAsset, NoteContent, NoteDraft, Paper } from "@lumora/shared";
 import { clamp01, mergeNearbyRects, normalizeRect } from "@lumora/shared";
+import { MacPdfPage } from "./MacPdfPage";
+import { usePdfJsRenderWindow } from "../hooks/usePdfJsRenderWindow";
 import { NativePdfLinkLayer } from "./NativePdfLinkLayer";
 import { NativePdfPage } from "./NativePdfPage";
 import { NativePdfTextLayer } from "./NativePdfTextLayer";
@@ -56,7 +58,7 @@ import {
   planPdfScroll,
   type PdfScrollIntent
 } from "../lib/pdfNavigation";
-import { captureZoomAnchor, resolveZoomAnchor } from "../lib/pdfZoomPreview";
+import { captureZoomAnchor, resolveZoomAnchor, zoomFocus } from "../lib/pdfZoomPreview";
 import { PdfLinkReturnController } from "../lib/pdfLinkReturn";
 import { isLegacyWebKit } from "../lib/webkitPolyfills";
 import { browserPrepareAppExitEvent } from "../lib/appExit";
@@ -146,6 +148,8 @@ type PdfReaderProps = {
 
 type WebKitGestureEvent = Event & {
   scale: number;
+  clientX?: number;
+  clientY?: number;
 };
 
 type NativePdfRendererState =
@@ -184,7 +188,7 @@ function PdfReaderComponent({
   searchNavRef
 }: PdfReaderProps) {
   const scrollRef = useRef<HTMLDivElement>(null);
-  const nativeListRef = useRef<HTMLDivElement>(null);
+  const previewListRef = useRef<HTMLDivElement>(null);
   const zoomPreview = useRef<{ anchor: ReturnType<typeof captureZoomAnchor>; clientX: number; clientY: number } | undefined>(undefined);
   const pageJumpInputRef = useRef<HTMLInputElement>(null);
   const pageRefs = useRef<Array<HTMLDivElement | null>>([]);
@@ -299,11 +303,20 @@ function PdfReaderComponent({
   renderedPageWidthRef.current = renderedPageWidth;
   viewportHeightRef.current = viewportHeight;
   pdfOverscanPagesRef.current = pdfRenderPolicy.overscanPages;
-  const virtualPageIndexes = useMemo(() => {
+  const mountedIndexes = useMemo(() => {
     // Keep the parsed PDF document warm for fast tab switching, but release
     // hidden canvases, text layers and native page images immediately.
     return listMountedPdfPageIndexes(numPages, pageRange, active);
   }, [active, numPages, pageRange]);
+
+  const [screenScale, setScreenScale] = useState(() => window.devicePixelRatio || 1);
+  const { pages: virtualPageIndexes, settle: settleMacPage } = usePdfJsRenderWindow(
+    pdfRenderPolicy.macPdfJs ? pdfDocument : undefined, mountedIndexes, visibleRange, renderedPageWidth, screenScale
+  );
+  const recordPageRatio = useCallback((index: number, ratio: number) => {
+    if (!Number.isFinite(ratio) || ratio <= 0) return;
+    setPageAspectRatios((current) => current[index] === ratio ? current : { ...current, [index]: ratio });
+  }, []);
 
   const visibleAnnotations = useMemo(
     () => annotations.filter((annotation) =>
@@ -417,6 +430,7 @@ function PdfReaderComponent({
 
     const resize = () => {
       if (!element.clientWidth || !element.clientHeight) return;
+      setScreenScale(window.devicePixelRatio || 1);
       setPageWidth(Math.max(420, element.clientWidth - 56));
       setViewportHeight(Math.max(1, element.clientHeight));
     };
@@ -424,7 +438,11 @@ function PdfReaderComponent({
 
     const observer = new ResizeObserver(resize);
     observer.observe(element);
-    return () => observer.disconnect();
+    window.addEventListener("resize", resize);
+    return () => {
+      observer.disconnect();
+      window.removeEventListener("resize", resize);
+    };
   }, [fileData, storedPdfFileName, paper?.id]);
 
   useEffect(() => {
@@ -557,9 +575,13 @@ function PdfReaderComponent({
   }, [numPages]);
 
   useLayoutEffect(() => {
-    const list = nativeListRef.current;
+    const list = previewListRef.current;
     const scroll = scrollRef.current;
     const preview = zoomPreview.current;
+    if (!active && pdfRenderPolicy.macPdfJs && pendingZoomRef.current !== undefined) {
+      clearZoomPreview();
+      commitPendingZoom();
+    }
     if (preview && list && scroll && pendingZoomRef.current === undefined) {
       clearZoomPreview();
       if (active && !pendingScrollIntent && !scrollCoordinatorRef.current.isRestoring && preview.anchor.index < numPages) {
@@ -577,7 +599,7 @@ function PdfReaderComponent({
     updatePageRange(scrollCoordinatorRef.current.isRestoring
       ? initialScrollRestoreRef.current
       : scroll?.scrollTop ?? viewState?.scrollTop ?? 0);
-  }, [pageMetrics, pdfRenderPolicy.overscanPages, viewportHeight]);
+  }, [pageMetrics, pdfRenderPolicy.overscanPages, viewportHeight, active]);
 
   useEffect(() => () => {
     // A closed tab can unmount during either debounce window; persist its last
@@ -677,54 +699,59 @@ function PdfReaderComponent({
       return;
     }
 
+    let pinching = false;
+    const previewZoom = (next: number, event: { clientX?: number; clientY?: number }) => {
+      const list = previewListRef.current;
+      if (list && pageMetricsRef.current.offsets.length) {
+        if (!zoomPreview.current) {
+          const { clientX, clientY } = zoomFocus(element.getBoundingClientRect(), event);
+          const rect = list.getBoundingClientRect();
+          const x = clientX - rect.left;
+          const y = clientY - rect.top;
+          list.style.transformOrigin = `${x}px ${y}px`;
+          zoomPreview.current = {
+            anchor: captureZoomAnchor(pageMetricsRef.current, renderedPageWidthRef.current, x - rect.width / 2, y),
+            clientX, clientY
+          };
+        }
+        // Scale the canvas, text, links and annotations as one layer. The
+        // backing resolution only changes when the gesture settles.
+        list.style.transform = `scale(${next / zoomRef.current})`;
+      }
+      scheduleZoom(next, pinching);
+    };
+
     const handleGestureStart = (event: Event) => {
       event.preventDefault();
-      gestureStartZoomRef.current = zoomRef.current;
+      pinching = Boolean(pdfRenderPolicy.macPdfJs);
+      gestureStartZoomRef.current = pendingZoomRef.current ?? zoomRef.current;
     };
     const handleGestureChange = (event: Event) => {
       event.preventDefault();
-      const scale = (event as WebKitGestureEvent).scale;
-      if (!Number.isFinite(scale)) {
-        return;
-      }
-
-      scheduleZoom(clamp(gestureStartZoomRef.current * scale, minZoom, maxZoom));
+      const gesture = event as WebKitGestureEvent;
+      if (!Number.isFinite(gesture.scale)) return;
+      previewZoom(clamp(gestureStartZoomRef.current * gesture.scale, minZoom, maxZoom), gesture);
     };
     const handleGestureEnd = (event: Event) => {
+      if (event.type === "blur" && !pinching) return;
       event.preventDefault();
+      pinching = false;
       commitPendingZoom();
     };
 
     const handleWheelZoom = (event: WheelEvent) => {
-      if (!event.ctrlKey) {
-        return;
-      }
-
+      if (!event.ctrlKey) return;
       event.preventDefault();
+      // WKWebView can deliver both event streams for the same pinch.
+      if (pinching) return;
       const scale = Math.exp(-event.deltaY * 0.002);
-      const next = clamp((pendingZoomRef.current ?? zoomRef.current) * scale, minZoom, maxZoom);
-      const list = nativeListRef.current;
-      if (list && pageMetricsRef.current.offsets.length) {
-        if (!zoomPreview.current) {
-          const rect = list.getBoundingClientRect();
-          const x = event.clientX - rect.left;
-          const y = event.clientY - rect.top;
-          list.style.transformOrigin = `${x}px ${y}px`;
-          zoomPreview.current = {
-            anchor: captureZoomAnchor(pageMetricsRef.current, renderedPageWidthRef.current, x - rect.width / 2, y),
-            clientX: event.clientX, clientY: event.clientY
-          };
-        }
-        // Preview every layer together without starting a Poppler process
-        // per wheel tick. Only the settled width requests a fresh image.
-        list.style.transform = `scale(${next / zoomRef.current})`;
-      }
-      scheduleZoom(next);
+      previewZoom(clamp((pendingZoomRef.current ?? zoomRef.current) * scale, minZoom, maxZoom), event);
     };
 
     element.addEventListener("gesturestart", handleGestureStart);
     element.addEventListener("gesturechange", handleGestureChange);
     element.addEventListener("gestureend", handleGestureEnd);
+    window.addEventListener("blur", handleGestureEnd);
     // React attaches `onWheel` as a passive listener, which silently ignores
     // preventDefault(); registering natively with {passive: false} is required
     // to stop the browser's own ctrl+wheel zoom.
@@ -733,9 +760,10 @@ function PdfReaderComponent({
       element.removeEventListener("gesturestart", handleGestureStart);
       element.removeEventListener("gesturechange", handleGestureChange);
       element.removeEventListener("gestureend", handleGestureEnd);
+      window.removeEventListener("blur", handleGestureEnd);
       element.removeEventListener("wheel", handleWheelZoom);
     };
-  }, [active, pdfRenderPolicy.debounceZoom]);
+  }, [active, pdfRenderPolicy.debounceZoom, pdfRenderPolicy.macPdfJs, hasStoredPdfPath, fileData, paper?.id]);
 
   useEffect(() => {
     if (!active) {
@@ -798,6 +826,7 @@ function PdfReaderComponent({
   }, [pdfSearchQuery, virtualPageIndexes]);
   const refreshVisibleSearchHighlightsRef = useRef(refreshVisibleSearchHighlights);
   refreshVisibleSearchHighlightsRef.current = refreshVisibleSearchHighlights;
+  const handleTextReady = useCallback(() => refreshVisibleSearchHighlightsRef.current(), []);
 
   // Search the PDF text model so virtualized, unmounted pages remain searchable.
   // DOM ranges are only measured for the small set of pages currently mounted.
@@ -1124,7 +1153,7 @@ function PdfReaderComponent({
   }
 
   function updatePageRange(scrollTop: number) {
-    if (nativePdfEnabled) updateVisibleRange(scrollTop);
+    if (nativePdfEnabled || pdfRenderPolicy.macPdfJs) updateVisibleRange(scrollTop);
     const nextRange = findPdfPageRange(pageMetrics, scrollTop, viewportHeight, pdfRenderPolicy.overscanPages);
     setPageRange((current) => current.start === nextRange.start && current.end === nextRange.end ? current : nextRange);
   }
@@ -1164,7 +1193,7 @@ function PdfReaderComponent({
       ? coordinator.beginRestore(plan)
       : coordinator.beginNavigation(plan);
 
-    if (nativePdfEnabled) updateVisibleRange(plan.top);
+    if (nativePdfEnabled || pdfRenderPolicy.macPdfJs) updateVisibleRange(plan.top);
     setPageRange((current) => current.start === plan.range.start && current.end === plan.range.end
       ? current
       : plan.range
@@ -1267,14 +1296,14 @@ function PdfReaderComponent({
 
   function clearZoomPreview() {
     zoomPreview.current = undefined;
-    const list = nativeListRef.current;
+    const list = previewListRef.current;
     if (list) {
       list.style.transform = "";
       list.style.transformOrigin = "";
     }
   }
 
-  function scheduleZoom(nextZoom: number) {
+  function scheduleZoom(nextZoom: number, pinching: boolean) {
     if (!pdfRenderPolicy.debounceZoom) {
       // zoomRef only syncs post-render; update it now so wheel events landing
       // before the next render compound from the latest value.
@@ -1285,11 +1314,11 @@ function PdfReaderComponent({
 
     pendingZoomRef.current = clamp(nextZoom, minZoom, maxZoom);
     hasExplicitZoomRef.current = true;
-    setHasExplicitZoom(true);
     if (zoomCommitTimerRef.current !== undefined) {
       window.clearTimeout(zoomCommitTimerRef.current);
     }
-    zoomCommitTimerRef.current = window.setTimeout(commitPendingZoom, zoomCommitDelayMs);
+    // A paused WebKit gesture is still live. Only wheel events lack an end signal.
+    zoomCommitTimerRef.current = pinching ? undefined : window.setTimeout(commitPendingZoom, zoomCommitDelayMs);
   }
 
   function commitPendingZoom() {
@@ -1308,6 +1337,8 @@ function PdfReaderComponent({
     hasExplicitZoomRef.current = explicit;
     setHasExplicitZoom(explicit);
     const target = clamp(nextZoom, minZoom, maxZoom);
+    // An older scroll debounce must not overwrite the new scale and anchor.
+    if (pendingViewStateRef.current) pendingViewStateRef.current.zoom = explicit ? target : undefined;
     if (target === zoomRef.current) clearZoomPreview();
     setZoom(target);
   }
@@ -1412,7 +1443,7 @@ function PdfReaderComponent({
             </div>
           )}
           {nativeRenderer.status === "ready" ? (
-            <div ref={nativeListRef} className="pdf-page-list" style={{ height: pageMetrics.totalHeight, minWidth: renderedPageWidth }}>
+            <div ref={previewListRef} className="pdf-page-list" style={{ height: pageMetrics.totalHeight, minWidth: renderedPageWidth }}>
               {virtualPageIndexes.map((index) => (
                 <div
                   className="page-shell virtualized"
@@ -1498,7 +1529,11 @@ function PdfReaderComponent({
               }}
               onLoadError={(error) => setLoadError(error.message)}
             >
-              <div className="pdf-page-list" style={{ height: pageMetrics.totalHeight }}>
+              <div
+                ref={pdfRenderPolicy.macPdfJs ? previewListRef : undefined}
+                className="pdf-page-list"
+                style={{ height: pageMetrics.totalHeight, minWidth: pdfRenderPolicy.macPdfJs ? renderedPageWidth : undefined }}
+              >
                 {virtualPageIndexes.map((index) => (
                   <div
                     className="page-shell virtualized"
@@ -1512,29 +1547,31 @@ function PdfReaderComponent({
                       minHeight: pageMetrics.heights[index]
                     }}
                   >
-                    <Page
-                      pageNumber={index + 1}
-                      width={renderedPageWidth}
-                      devicePixelRatio={resolvePdfDevicePixelRatio(
-                      window.devicePixelRatio || 1,
-                      renderedPageWidth,
-                      pageAspectRatios[index] ?? defaultPdfPageAspectRatio,
-                      pdfRenderPolicy
+                    {pdfRenderPolicy.macPdfJs ? (
+                      <MacPdfPage
+                        index={index}
+                        width={renderedPageWidth}
+                        height={pageMetrics.heights[index]}
+                        pixelRatio={resolvePdfDevicePixelRatio(
+                          screenScale, renderedPageWidth, pageAspectRatios[index] ?? defaultPdfPageAspectRatio, pdfRenderPolicy
+                        )}
+                        onLoad={recordPageRatio}
+                        onTextReady={handleTextReady}
+                        onSettled={settleMacPage}
+                      />
+                    ) : (
+                      <Page
+                        pageNumber={index + 1}
+                        width={renderedPageWidth}
+                        devicePixelRatio={resolvePdfDevicePixelRatio(
+                          screenScale, renderedPageWidth, pageAspectRatios[index] ?? defaultPdfPageAspectRatio, pdfRenderPolicy
+                        )}
+                        renderAnnotationLayer
+                        renderTextLayer
+                        onLoadSuccess={(page) => recordPageRatio(index, page.originalHeight / page.originalWidth)}
+                        onRenderTextLayerSuccess={handleTextReady}
+                      />
                     )}
-                      renderAnnotationLayer
-                      renderTextLayer
-                      onLoadSuccess={(page) => {
-                        const ratio = page.originalHeight / page.originalWidth;
-                        if (!Number.isFinite(ratio) || ratio <= 0) {
-                          return;
-                        }
-                        setPageAspectRatios((current) => current[index] === ratio
-                          ? current
-                          : { ...current, [index]: ratio }
-                        );
-                      }}
-                      onRenderTextLayerSuccess={refreshVisibleSearchHighlights}
-                    />
                     <AnnotationOverlay
                       annotations={visibleAnnotations.filter((annotation) => annotation.pageIndex === index)}
                       onMoveAnnotation={(annotation, position) => onCreateAnnotation(moveNoteMarker(annotation, position))}

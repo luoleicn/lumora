@@ -13,3 +13,19 @@ export function resolveZoomAnchor(metrics: PdfPageMetrics, width: number, anchor
     y: metrics.offsets[anchor.index] + metrics.heights[anchor.index] * anchor.y
   };
 }
+
+// WebKit gesture events can omit mouse coordinates (or provide a point
+// outside the reader). Anchor these gestures to the visible centre.
+export function zoomFocus(
+  viewport: Pick<DOMRect, "left" | "top" | "width" | "height">,
+  event: { clientX?: number; clientY?: number }
+) {
+  const { clientX, clientY } = event;
+  const { left, top, width, height } = viewport;
+  if (clientX !== undefined && clientY !== undefined
+    && clientX >= left && clientX <= left + width
+    && clientY >= top && clientY <= top + height) {
+    return { clientX, clientY };
+  }
+  return { clientX: left + width / 2, clientY: top + height / 2 };
+}
