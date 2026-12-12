@@ -1,62 +1,74 @@
-import { memo, useEffect, useState } from "react";
-import { renderNativePdfPage } from "../lib/nativePdfRenderer";
+import { memo, useLayoutEffect, useRef, useState } from "react";
+import { normalizeNativePdfPixelWidth, renderNativePdfPage } from "../lib/nativePdfRenderer";
 
 type NativePdfPageProps = {
   sessionId: string;
   pageNumber: number;
   cssWidth: number;
   devicePixelRatio: number;
+  visible: boolean;
 };
 
 export const NativePdfPage = memo(function NativePdfPage({
   sessionId,
   pageNumber,
   cssWidth,
-  devicePixelRatio
+  devicePixelRatio,
+  visible
 }: NativePdfPageProps) {
-  const [source, setSource] = useState<string>();
+  const width = normalizeNativePdfPixelWidth(cssWidth * devicePixelRatio);
+  const page = `${sessionId}:${pageNumber}`;
+  const [image, setImage] = useState<{ page: string; width: number; url: string }>();
   const [error, setError] = useState<string>();
+  const urls = useRef(new Set<string>());
 
-  useEffect(() => {
-    let cancelled = false;
-    let objectUrl: string | undefined;
-    setSource(undefined);
+  // Keep displaying the last decoded image during zoom and resize. Release
+  // its URL only after React has committed the replacement to the DOM.
+  useLayoutEffect(() => {
+    const owned = urls.current;
+    return () => {
+      for (const url of owned) URL.revokeObjectURL(url);
+      owned.clear();
+    };
+  }, [page]);
+
+  useLayoutEffect(() => {
+    for (const url of urls.current) {
+      if (url !== image?.url) {
+        URL.revokeObjectURL(url);
+        urls.current.delete(url);
+      }
+    }
+  }, [image]);
+
+  useLayoutEffect(() => {
+    if (image?.page === page && image.width === width) return;
+    const controller = new AbortController();
+    const { signal } = controller;
     setError(undefined);
-
-    void renderNativePdfPage(sessionId, pageNumber, cssWidth * devicePixelRatio)
-      .then((bytes) => {
-        if (cancelled) {
-          return;
+    void renderNativePdfPage(sessionId, pageNumber, width, { signal, visible })
+      .then(async (blob) => {
+        if (signal.aborted) return;
+        const url = URL.createObjectURL(blob);
+        const next = new Image();
+        next.src = url;
+        try {
+          await next.decode();
+          if (signal.aborted) return;
+          urls.current.add(url);
+          setImage({ page, width, url });
+        } finally {
+          if (!urls.current.has(url)) URL.revokeObjectURL(url);
         }
-        objectUrl = URL.createObjectURL(new Blob([bytes.slice().buffer as ArrayBuffer], { type: "image/png" }));
-        setSource(objectUrl);
       })
       .catch((reason) => {
-        if (!cancelled) {
-          setError(reason instanceof Error ? reason.message : String(reason));
-        }
+        if (!signal.aborted) setError(reason instanceof Error ? reason.message : String(reason));
       });
+    return () => controller.abort();
+  }, [sessionId, pageNumber, page, width, visible, image]);
 
-    return () => {
-      cancelled = true;
-      if (objectUrl) {
-        URL.revokeObjectURL(objectUrl);
-      }
-    };
-  }, [cssWidth, devicePixelRatio, pageNumber, sessionId]);
-
-  if (error) {
-    return <div className="native-pdf-page-status">Page render failed: {error}</div>;
+  if (!image || image.page !== page) {
+    return <div className="native-pdf-page-status">{error ? `Page render failed: ${error}` : "Rendering page..."}</div>;
   }
-  if (!source) {
-    return <div className="native-pdf-page-status">Rendering page...</div>;
-  }
-  return (
-    <img
-      className="native-pdf-page-image"
-      src={source}
-      alt=""
-      draggable={false}
-    />
-  );
+  return <img className="native-pdf-page-image" src={image.url} alt="" draggable={false} />;
 });

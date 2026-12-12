@@ -23,7 +23,7 @@ lumora 取意 Lumos + Aurora，是一款**本地优先（local-first）**的桌�
 
 ## 技术栈
 
-- **桌面外壳**：Tauri v2（Rust）
+- **桌面外壳**：Tauri 3 Alpha（Rust）
 - **前端**：React 19 + TypeScript + Vite 7，PDF 渲染用 `pdfjs-dist` / `react-pdf`
 - **本地存储**：原生 SQLite（`rusqlite`，bundled）+ 文件系统落盘
 - **云同步**：七牛 Kodo（`qiniu-sdk`），密钥通过系统钥匙串（`keyring`）保存
@@ -43,16 +43,16 @@ docs                # 项目主页与同步协议文档
 - **Node.js ≥ 22**
 - **npm ≥ 11**
 - **Git**（获取源码）
-- **Rust 稳定版工具链**（用于 `tauri dev` 与原生打包）——通过 [rustup](https://rustup.rs) 安装
+- **Rust 稳定版工具链 ≥ 1.95**（用于 `tauri dev` 与原生打包）——通过 [rustup](https://rustup.rs) 安装
 - **macOS**：安装 Xcode Command Line Tools（`xcode-select --install`），提供 C 工具链与 WebKit；`rusqlite` 使用 bundled 模式，**无需**单独安装 SQLite
-- **Ubuntu / Debian**：安装 WebKitGTK 与 GTK 开发库、Secret Service（密钥存储）以及打包工具。`rusqlite` 使用 bundled 模式，**无需**单独安装 SQLite：
+- **Ubuntu / Debian**：安装 GTK 4 开发库、Secret Service（密钥存储）以及打包工具。`rusqlite` 使用 bundled 模式，**无需**单独安装 SQLite：
 
   ```bash
   sudo apt update
   sudo apt install -y \
-    libwebkit2gtk-4.1-dev libgtk-3-dev libsecret-1-dev librsvg2-dev \
+    libgtk-4-dev binutils libsecret-1-dev librsvg2-dev \
     build-essential pkg-config libdbus-1-dev libssl-dev patchelf file curl wget \
-    libxdo-dev libayatana-appindicator3-dev poppler-utils
+    libnss3 libgbm1 xdg-desktop-portal poppler-utils
   ```
 
   > `libsecret`（配合 GNOME Keyring / KWallet 等 Secret Service 后端）用于安全保存云同步密钥；桌面会话未运行 Secret Service 时，密钥读写会失败。
@@ -152,9 +152,9 @@ npm run tauri:build:linux --workspace @lumora/desktop
 
 > `tauri:build`（macOS 用）固定 `--bundles app`，而 `app` 不是 Linux 的有效包类型，故 Linux 单独用 `tauri:build:linux` 脚本（`--bundles deb,appimage`）。
 
-Linux 构建会在编译前检查系统开发库和打包工具。若提示缺少依赖，执行**环境要求**中 Ubuntu / Debian 的安装命令后重试。`unable to find library -lgtk-3` 或 `-lwebkit2gtk-4.1` 等链接错误也说明缺少开发包；仅有运行时库和已有的 Cargo 编译缓存不足以完成构建。
+Linux 使用随包分发的 [Chromium Embedded Framework（CEF）](https://v3.tauri.app/develop/cef/)。macOS 保留 WKWebView，Windows 保留 WebView2。首次 Linux 构建会把 CEF 下载到 `~/.cache/tauri-cef`，可用 `CEF_PATH` 指定其他位置。请预留数 GB 空间用于解压、编译和打包。运行时需要 X11 或 XWayland，文件选择器使用桌面门户。
 
-若 AppImage 打包提示 `failed to run linuxdeploy`，追加 `-- --verbose` 重试以查看底层错误。打包工具可能需要从 GitHub 下载 AppImage 运行时；若下载失败，可从[官方运行时发布页](https://github.com/AppImage/type2-runtime/releases)下载匹配架构的文件，并在构建时设置 `LDAI_RUNTIME_FILE=/运行时文件的绝对路径`，这是打包工具[支持的配置项](https://github.com/linuxdeploy/linuxdeploy-plugin-appimage#optional-variables)。
+升级前请完全退出旧版。首次启动会沿用 `lumora.db` 和磁盘上的 PDF，从 WebKitGTK 读取存储目录、同步设置和工作区，并按 SHA-256 匹配仅保存在旧版 IndexedDB 的附件。旧配置保留在原处。Chromium 配置和附件保存在 `$XDG_DATA_HOME/com.lumora.desktop/cef`（默认位于 `~/.local/share` 下）。
 
 默认面向当前机器架构。下面以 x86_64 / amd64 为例，实际文件名中的版本号、架构以构建输出为准：
 
@@ -175,9 +175,9 @@ chmod +x apps/desktop/src-tauri/target/release/bundle/appimage/lumora_*_amd64.Ap
 ./apps/desktop/src-tauri/target/release/bundle/appimage/lumora_*_amd64.AppImage
 ```
 
-也可以在已安装上述运行依赖的桌面会话中直接执行 `./apps/desktop/src-tauri/target/release/lumora`。分发到其他机器时优先使用安装包或 AppImage。
+推荐在 Ubuntu 上安装 `.deb`，它会配置 Chromium 沙箱助手。直接运行构建目录中的程序时，请保留旁边的 CEF 文件。开发环境需要系统允许用户命名空间或提供已配置的 Chromium 沙箱助手。若已安装 Chrome，可在执行 `tauri:dev` 或 `tauri:build:linux` 前设置 `export CHROME_DEVEL_SANDBOX=/opt/google/chrome/chrome-sandbox`。该文件应由 root 所有，权限为 4755。此选项仅影响本地构建目录，安装包始终使用 CEF 自带的助手。
 
-Linux 包的兼容性受构建机 glibc 等系统库版本影响；需要兼容较老系统时，应在目标范围内最老、且提供 WebKitGTK 4.1 的系统上构建。当前 Release 工作流使用 Ubuntu 22.04，详见 [Tauri AppImage 兼容性说明](https://v2.tauri.app/distribute/appimage/#limitations)。
+AppImage 可能提示为当前文件配置 AppArmor 权限。若移动该文件，可能需要重新配置。Linux 包的兼容性取决于构建机的 glibc 和系统库版本。当前 Release 工作流使用 Ubuntu 22.04。
 
 ### Windows（x64）
 

@@ -56,6 +56,7 @@ import {
   planPdfScroll,
   type PdfScrollIntent
 } from "../lib/pdfNavigation";
+import { captureZoomAnchor, resolveZoomAnchor } from "../lib/pdfZoomPreview";
 import { PdfLinkReturnController } from "../lib/pdfLinkReturn";
 import { isLegacyWebKit } from "../lib/webkitPolyfills";
 import { browserPrepareAppExitEvent } from "../lib/appExit";
@@ -114,6 +115,7 @@ type NotePopoverSize = {
 };
 
 export type PdfSearchState = {
+  pending?: boolean;
   totalMatches: number;
   activeMatchIndex: number;
 };
@@ -159,7 +161,7 @@ const minZoom = 0.5;
 const maxZoom = 3;
 const zoomCommitDelayMs = 160;
 const viewStateCommitDelayMs = 200;
-const initialPageRange: PdfPageRange = { start: 0, end: 0 };
+const initialPageRange: PdfPageRange = { start: 0, end: -1 };
 let activePdfRenderPolicy = detectPdfRenderPolicy(isLegacyWebKit);
 const pdfRenderPolicyReady = detectPdfRenderPolicyWithGraphics(isLegacyWebKit).then((policy) => {
   activePdfRenderPolicy = policy;
@@ -182,6 +184,8 @@ function PdfReaderComponent({
   searchNavRef
 }: PdfReaderProps) {
   const scrollRef = useRef<HTMLDivElement>(null);
+  const nativeListRef = useRef<HTMLDivElement>(null);
+  const zoomPreview = useRef<{ anchor: ReturnType<typeof captureZoomAnchor>; clientX: number; clientY: number } | undefined>(undefined);
   const pageJumpInputRef = useRef<HTMLInputElement>(null);
   const pageRefs = useRef<Array<HTMLDivElement | null>>([]);
   const initialScrollRestoreRef = useRef(viewState?.scrollTop ?? 0);
@@ -210,6 +214,7 @@ function PdfReaderComponent({
   const [pageWidth, setPageWidth] = useState(760);
   const [viewportHeight, setViewportHeight] = useState(700);
   const [pageAspectRatios, setPageAspectRatios] = useState<Record<number, number>>({});
+  const [visibleRange, setVisibleRange] = useState<PdfPageRange>(initialPageRange);
   const [pageRange, setPageRange] = useState<PdfPageRange>(initialPageRange);
   const [zoom, setZoom] = useState(viewState?.zoom ?? 1);
   const zoomRef = useRef(zoom);
@@ -233,6 +238,8 @@ function PdfReaderComponent({
   const [findMatches, setFindMatches] = useState<PdfSearchMatch[]>([]);
   const [searchTargets, setSearchTargets] = useState<PdfSearchTarget[]>([]);
   const [activeMatchIndex, setActiveMatchIndex] = useState(-1);
+  const [nativeFindQuery, setNativeFindQuery] = useState("");
+  const pendingFindDirection = useRef<"next" | "previous" | undefined>(undefined);
   const searchTargetsRef = useRef<PdfSearchTarget[]>([]);
   const effectiveFileData = fileData ?? rangeFallbackFileData;
   const documentFile = useMemo(
@@ -409,6 +416,7 @@ function PdfReaderComponent({
     }
 
     const resize = () => {
+      if (!element.clientWidth || !element.clientHeight) return;
       setPageWidth(Math.max(420, element.clientWidth - 56));
       setViewportHeight(Math.max(1, element.clientHeight));
     };
@@ -464,6 +472,11 @@ function PdfReaderComponent({
     setPdfDocument(undefined);
     setPageAspectRatios({});
     setPageRange(initialPageRange);
+    setVisibleRange(initialPageRange);
+    clearZoomPreview();
+    if (zoomCommitTimerRef.current !== undefined) window.clearTimeout(zoomCommitTimerRef.current);
+    zoomCommitTimerRef.current = undefined;
+    pendingZoomRef.current = undefined;
     setLoadError(undefined);
     setPageJumpOpen(false);
     setPageJumpValue("");
@@ -544,7 +557,26 @@ function PdfReaderComponent({
   }, [numPages]);
 
   useLayoutEffect(() => {
-    updatePageRange(scrollRef.current?.scrollTop ?? viewState?.scrollTop ?? 0);
+    const list = nativeListRef.current;
+    const scroll = scrollRef.current;
+    const preview = zoomPreview.current;
+    if (preview && list && scroll && pendingZoomRef.current === undefined) {
+      clearZoomPreview();
+      if (active && !pendingScrollIntent && !scrollCoordinatorRef.current.isRestoring && preview.anchor.index < numPages) {
+        const point = resolveZoomAnchor(pageMetrics, renderedPageWidth, preview.anchor);
+        const rect = list.getBoundingClientRect();
+        scroll.scrollBy({
+          left: rect.left + rect.width / 2 + point.xFromCenter - preview.clientX,
+          top: rect.top + point.y - preview.clientY,
+          behavior: "instant"
+        });
+      }
+    }
+    // Start at the saved page instead of issuing page-one jobs that will
+    // immediately be discarded when the deferred scroll restoration lands.
+    updatePageRange(scrollCoordinatorRef.current.isRestoring
+      ? initialScrollRestoreRef.current
+      : scroll?.scrollTop ?? viewState?.scrollTop ?? 0);
   }, [pageMetrics, pdfRenderPolicy.overscanPages, viewportHeight]);
 
   useEffect(() => () => {
@@ -670,7 +702,24 @@ function PdfReaderComponent({
 
       event.preventDefault();
       const scale = Math.exp(-event.deltaY * 0.002);
-      scheduleZoom(clamp((pendingZoomRef.current ?? zoomRef.current) * scale, minZoom, maxZoom));
+      const next = clamp((pendingZoomRef.current ?? zoomRef.current) * scale, minZoom, maxZoom);
+      const list = nativeListRef.current;
+      if (list && pageMetricsRef.current.offsets.length) {
+        if (!zoomPreview.current) {
+          const rect = list.getBoundingClientRect();
+          const x = event.clientX - rect.left;
+          const y = event.clientY - rect.top;
+          list.style.transformOrigin = `${x}px ${y}px`;
+          zoomPreview.current = {
+            anchor: captureZoomAnchor(pageMetricsRef.current, renderedPageWidthRef.current, x - rect.width / 2, y),
+            clientX: event.clientX, clientY: event.clientY
+          };
+        }
+        // Preview every layer together without starting a Poppler process
+        // per wheel tick. Only the settled width requests a fresh image.
+        list.style.transform = `scale(${next / zoomRef.current})`;
+      }
+      scheduleZoom(next);
     };
 
     element.addEventListener("gesturestart", handleGestureStart);
@@ -754,64 +803,67 @@ function PdfReaderComponent({
   // DOM ranges are only measured for the small set of pages currently mounted.
   useEffect(() => {
     const query = pdfSearchQuery?.trim();
-    if (!query || !active || (!pdfDocument && !nativePdfSessionId)) {
-      setFindMatches([]);
-      setSearchTargets([]);
-      setActiveMatchIndex(-1);
-      searchTargetsRef.current = [];
-      onPdfSearchUpdate?.({ totalMatches: 0, activeMatchIndex: -1 });
-      return undefined;
-    }
+    setFindMatches([]);
+    setSearchTargets([]);
+    setNativeFindQuery("");
+    setActiveMatchIndex(-1);
+    searchTargetsRef.current = [];
+    pendingFindDirection.current = undefined;
+    const pending = !!(query && active && (pdfDocument || nativePdfSessionId));
+    onPdfSearchUpdate?.({ totalMatches: 0, activeMatchIndex: -1, pending });
+    if (!query || !pending) return;
 
     let cancelled = false;
-    const search = nativePdfSessionId
-      ? findInNativePdfText(nativePdfSessionId, query)
-      : findInPdfText(pdfDocument!, query, () => cancelled);
-    void search.then((targets) => {
-      if (cancelled) {
-        return;
+    let frame: number | undefined;
+    const timer = window.setTimeout(async () => {
+      try {
+        const targets = nativePdfSessionId
+          ? await findInNativePdfText(nativePdfSessionId, query)
+          : await findInPdfText(pdfDocument!, query, () => cancelled);
+        if (cancelled) return;
+        setSearchTargets(targets);
+        searchTargetsRef.current = targets;
+        if (nativePdfSessionId) {
+          setNativeFindQuery(targets.length ? query : "");
+        } else {
+          frame = requestAnimationFrame(() => refreshVisibleSearchHighlightsRef.current(query));
+        }
+        // A query alone never takes scroll ownership. Preserve Enter pressed
+        // while the debounce timer or text extraction was still running.
+        const direction = pendingFindDirection.current;
+        pendingFindDirection.current = undefined;
+        if (direction && targets.length) {
+          navigateToMatch(direction, -1);
+        } else {
+          onPdfSearchUpdate?.({ totalMatches: targets.length, activeMatchIndex: -1 });
+        }
+      } catch {
+        if (!cancelled) onPdfSearchUpdate?.({ totalMatches: 0, activeMatchIndex: -1 });
       }
-
-      setSearchTargets(targets);
-      searchTargetsRef.current = targets;
-      // Finding and navigating are separate operations. A new query highlights
-      // visible matches but does not take scroll ownership from the user.
-      setActiveMatchIndex(-1);
-      onPdfSearchUpdate?.({ totalMatches: targets.length, activeMatchIndex: -1 });
-      requestAnimationFrame(() => refreshVisibleSearchHighlightsRef.current(query));
-    }).catch(() => {
-      if (cancelled) {
-        return;
-      }
-      setFindMatches([]);
-      setSearchTargets([]);
-      searchTargetsRef.current = [];
-      setActiveMatchIndex(-1);
-      onPdfSearchUpdate?.({ totalMatches: 0, activeMatchIndex: -1 });
-    });
-
+    }, 120);
     return () => {
       cancelled = true;
+      window.clearTimeout(timer);
+      if (frame !== undefined) cancelAnimationFrame(frame);
     };
   }, [pdfDocument, nativePdfSessionId, pdfSearchQuery, active, onPdfSearchUpdate]);
 
-  function goToNextFindMatch() {
+  function navigateToMatch(direction: "next" | "previous", current: number) {
     const targets = searchTargetsRef.current;
-    if (targets.length === 0) return;
-    const next = nextPdfSearchMatchIndex(activeMatchIndex, targets.length);
-    setActiveMatchIndex(next);
-    onPdfSearchUpdate?.({ totalMatches: targets.length, activeMatchIndex: next });
-    scrollToPage(targets[next].pageIndex, "smooth");
+    if (!targets.length) {
+      pendingFindDirection.current = direction;
+      return;
+    }
+    const index = direction === "next"
+      ? nextPdfSearchMatchIndex(current, targets.length)
+      : previousPdfSearchMatchIndex(current, targets.length);
+    setActiveMatchIndex(index);
+    onPdfSearchUpdate?.({ totalMatches: targets.length, activeMatchIndex: index });
+    scrollToPage(targets[index].pageIndex, "smooth");
   }
 
-  function goToPrevFindMatch() {
-    const targets = searchTargetsRef.current;
-    if (targets.length === 0) return;
-    const prev = previousPdfSearchMatchIndex(activeMatchIndex, targets.length);
-    setActiveMatchIndex(prev);
-    onPdfSearchUpdate?.({ totalMatches: targets.length, activeMatchIndex: prev });
-    scrollToPage(targets[prev].pageIndex, "smooth");
-  }
+  function goToNextFindMatch() { navigateToMatch("next", activeMatchIndex); }
+  function goToPrevFindMatch() { navigateToMatch("previous", activeMatchIndex); }
 
   // Register find navigation with the app toolbar. Only the active reader
   // registers, so the toolbar always drives the tab the user is looking at.
@@ -1072,8 +1124,14 @@ function PdfReaderComponent({
   }
 
   function updatePageRange(scrollTop: number) {
+    if (nativePdfEnabled) updateVisibleRange(scrollTop);
     const nextRange = findPdfPageRange(pageMetrics, scrollTop, viewportHeight, pdfRenderPolicy.overscanPages);
     setPageRange((current) => current.start === nextRange.start && current.end === nextRange.end ? current : nextRange);
+  }
+
+  function updateVisibleRange(top: number) {
+    const next = findPdfPageRange(pageMetricsRef.current, top, viewportHeightRef.current, 0);
+    setVisibleRange((prev) => prev.start === next.start && prev.end === next.end ? prev : next);
   }
 
   function scrollToPage(pageIndex: number, behavior: ScrollBehavior = "auto") {
@@ -1106,6 +1164,7 @@ function PdfReaderComponent({
       ? coordinator.beginRestore(plan)
       : coordinator.beginNavigation(plan);
 
+    if (nativePdfEnabled) updateVisibleRange(plan.top);
     setPageRange((current) => current.start === plan.range.start && current.end === plan.range.end
       ? current
       : plan.range
@@ -1206,6 +1265,15 @@ function PdfReaderComponent({
     });
   }, []);
 
+  function clearZoomPreview() {
+    zoomPreview.current = undefined;
+    const list = nativeListRef.current;
+    if (list) {
+      list.style.transform = "";
+      list.style.transformOrigin = "";
+    }
+  }
+
   function scheduleZoom(nextZoom: number) {
     if (!pdfRenderPolicy.debounceZoom) {
       // zoomRef only syncs post-render; update it now so wheel events landing
@@ -1239,7 +1307,9 @@ function PdfReaderComponent({
     pendingZoomRef.current = undefined;
     hasExplicitZoomRef.current = explicit;
     setHasExplicitZoom(explicit);
-    setZoom(clamp(nextZoom, minZoom, maxZoom));
+    const target = clamp(nextZoom, minZoom, maxZoom);
+    if (target === zoomRef.current) clearZoomPreview();
+    setZoom(target);
   }
 
   async function handleTranslate(quote: string) {
@@ -1342,12 +1412,12 @@ function PdfReaderComponent({
             </div>
           )}
           {nativeRenderer.status === "ready" ? (
-            <div className="pdf-page-list" style={{ height: pageMetrics.totalHeight }}>
+            <div ref={nativeListRef} className="pdf-page-list" style={{ height: pageMetrics.totalHeight, minWidth: renderedPageWidth }}>
               {virtualPageIndexes.map((index) => (
                 <div
                   className="page-shell virtualized"
                   data-page-index={index}
-                  key={index}
+                  key={`${nativeRenderer.document.sessionId}:${index}`}
                   ref={(element) => {
                     pageRefs.current[index] = element;
                   }}
@@ -1364,6 +1434,7 @@ function PdfReaderComponent({
                     }}
                   >
                     <NativePdfPage
+                      visible={index >= visibleRange.start && index <= visibleRange.end}
                       sessionId={nativeRenderer.document.sessionId}
                       pageNumber={index + 1}
                       cssWidth={renderedPageWidth}
@@ -1376,11 +1447,14 @@ function PdfReaderComponent({
                     />
                   </div>
                   <NativePdfTextLayer
+                    visible={index >= visibleRange.start && index <= visibleRange.end}
                     sessionId={nativeRenderer.document.sessionId}
                     pageNumber={index + 1}
                     page={nativeRenderer.document.pages[index]}
                     cssHeight={pageMetrics.heights[index]}
-                    onReady={refreshVisibleSearchHighlights}
+                    findQuery={nativeFindQuery}
+                    activeMatch={searchTargets[activeMatchIndex]?.pageIndex === index
+                      ? searchTargets[activeMatchIndex].pageMatchIndex : undefined}
                     onTextLinks={registerTextLinks}
                   />
                   <NativePdfLinkLayer

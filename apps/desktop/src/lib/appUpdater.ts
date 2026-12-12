@@ -171,7 +171,6 @@ export class AppUpdater {
       const proxy = buildUpdaterProxy(proxySettings);
       const update = await this.dependencies.check({
         timeout: 15_000,
-        allowDowngrades: false,
         ...(proxy ? { proxy } : {})
       });
 

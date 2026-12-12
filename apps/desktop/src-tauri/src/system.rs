@@ -8,9 +8,7 @@ pub(crate) struct LinuxGraphicsCapability {
 }
 
 
-/// Detect Linux graphics hardware outside WebKit. Creating a WebGL context just
-/// to probe the renderer can itself trigger WebKitGTK driver bugs, so the
-/// frontend receives a conservative capability tier derived from DRM/sysfs.
+/// Estimate the Poppler image budget from DRM/sysfs without creating a WebGL context.
 #[tauri::command]
 pub(crate) fn linux_graphics_capability() -> LinuxGraphicsCapability {
     #[cfg(target_os = "linux")]

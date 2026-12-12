@@ -101,12 +101,6 @@ pub(crate) struct LoadedLibrary {
     empty: bool,
 }
 
-fn lock_library_pool() -> Result<std::sync::MutexGuard<'static, LibraryPool>, String> {
-    LIBRARY_POOL
-        .lock()
-        .map_err(|_| "Library connection pool lock is poisoned.".to_string())
-}
-
 fn new_library_connection(database_path: &Path) -> Result<rusqlite::Connection, String> {
     let connection = rusqlite::Connection::open(database_path)
         .map_err(|error| format!("Failed to open library database: {error}"))?;
@@ -115,48 +109,49 @@ fn new_library_connection(database_path: &Path) -> Result<rusqlite::Connection, 
 }
 
 pub(crate) fn open_library_db<R: Runtime>(app: &AppHandle<R>) -> Result<PooledConnection, String> {
-    let initialized_path = {
-        let mut pool = lock_library_pool()?;
-        match pool.database_path.clone() {
-            Some(path) => {
-                if let Some(connection) = pool.idle.pop() {
-                    return Ok(PooledConnection { connection: Some(connection) });
-                }
-                Some(path)
-            }
-            None => None,
+    let connection = checkout(&LIBRARY_POOL, || {
+        app.path()
+            .app_data_dir()
+            .map_err(|error| format!("Failed to resolve app data dir: {error}"))
+    })?;
+    Ok(PooledConnection { connection: Some(connection) })
+}
+
+fn checkout(
+    pool: &Mutex<LibraryPool>,
+    resolve_dir: impl FnOnce() -> Result<PathBuf, String>,
+) -> Result<rusqlite::Connection, String> {
+    let mut pool = pool.lock().map_err(|_| "Library connection pool lock is poisoned.".to_string())?;
+    if let Some(path) = pool.database_path.clone() {
+        if let Some(connection) = pool.idle.pop() {
+            return Ok(connection);
         }
-    };
-    if let Some(path) = initialized_path {
-        return Ok(PooledConnection { connection: Some(new_library_connection(&path)?) });
+        // Normal requests can open extra connections in parallel.
+        drop(pool);
+        return new_library_connection(&path);
     }
 
-    // First open in this process: resolve the path and initialize the schema.
-    // A racing second caller repeats the initialization; every step is
-    // idempotent and serialized by SQLite's own locking.
-    let dir = app
-        .path()
-        .app_data_dir()
-        .map_err(|error| format!("Failed to resolve app data dir: {error}"))?;
+    // Only the first caller may switch SQLite to WAL and create the indexes.
+    // Concurrent journal-mode upgrades can fail immediately with SQLITE_BUSY.
+    // Publish the path after all steps succeed so errors remain retryable.
+    let dir = resolve_dir()?;
     std::fs::create_dir_all(&dir).map_err(|error| format!("Failed to create app data dir: {error}"))?;
     let database_path = dir.join("lumora.db");
     let connection = new_library_connection(&database_path)?;
     init_library_schema(&connection)?;
     crate::cloud_sync::init_sync_schema(&connection)?;
     crate::search::ensure_search_index(&connection)?;
-    lock_library_pool()?.database_path = Some(database_path);
-    Ok(PooledConnection { connection: Some(connection) })
+    pool.database_path = Some(database_path);
+    Ok(connection)
 }
 
 fn configure_library_connection(connection: &rusqlite::Connection) -> Result<(), String> {
     connection
         .busy_timeout(DATABASE_BUSY_TIMEOUT)
         .map_err(|error| format!("Failed to configure library database: {error}"))?;
-    // journal_mode is persistent but harmless to reassert; synchronous is
-    // per-connection. NORMAL is the recommended level under WAL: commits skip
-    // the per-transaction fsync while WAL keeps the database corruption-safe.
+    // WAL persists after init_library_schema. Only synchronous is per connection.
     connection
-        .execute_batch("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;")
+        .execute_batch("PRAGMA synchronous = NORMAL;")
         .map_err(|error| format!("Failed to configure library database: {error}"))
 }
 
@@ -539,6 +534,35 @@ mod tests {
         let rows = load_annotation_rows(&connection, None).unwrap();
         assert_eq!(rows.len(), 1);
         assert!(rows[0].contains("a3"));
+    }
+
+    #[test]
+    fn concurrent_first_open_initializes_once_and_recovers_after_failure() {
+        use std::sync::{atomic::{AtomicUsize, Ordering}, Barrier, Mutex};
+
+        let root = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let pool = Mutex::new(super::LibraryPool { database_path: None, idle: Vec::new() });
+        assert!(super::checkout(&pool, || Err("unavailable".into())).is_err());
+        let starts = AtomicUsize::new(0);
+        let barrier = Barrier::new(8);
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                scope.spawn(|| {
+                    barrier.wait();
+                    let db = super::checkout(&pool, || {
+                        starts.fetch_add(1, Ordering::SeqCst);
+                        Ok(root.clone())
+                    }).unwrap();
+                    let mode: String = db.query_row("PRAGMA journal_mode", [], |row| row.get(0)).unwrap();
+                    assert_eq!(mode, "wal");
+                    for table in ["entities", "sync_cursors", "search_index"] {
+                        db.prepare(&format!("SELECT * FROM {table} LIMIT 1")).unwrap();
+                    }
+                });
+            }
+        });
+        assert_eq!(starts.load(Ordering::SeqCst), 1);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

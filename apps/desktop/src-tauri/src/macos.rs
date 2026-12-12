@@ -15,6 +15,9 @@ pub(crate) fn enable_trackpad_pinch_zoom<R: Runtime>(app: &tauri::App<R>) {
     };
 
     let _ = window.with_webview(|webview| unsafe {
+        let Some(webview) = webview.downcast_ref::<tauri_runtime_wry::Webview>() else {
+            return;
+        };
         let view = &*(webview.inner() as *const objc2_web_kit::WKWebView);
         view.setAllowsMagnification(true);
     });
@@ -118,6 +121,9 @@ pub(crate) fn reset_native_magnification<R: Runtime>(app_handle: &AppHandle<R>) 
     };
 
     let _ = window.with_webview(|webview| unsafe {
+        let Some(webview) = webview.downcast_ref::<tauri_runtime_wry::Webview>() else {
+            return;
+        };
         let view = &*(webview.inner() as *const objc2_web_kit::WKWebView);
         view.setMagnification(1.0);
     });

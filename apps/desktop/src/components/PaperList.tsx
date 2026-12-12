@@ -1,10 +1,11 @@
 import { ChevronRight, FileCheck2, FileDown, FilePlus2, FileQuestion, FileText, FolderInput, FolderMinus, RotateCcw, Star, Trash2 } from "lucide-react";
 import type { FileAsset, LibraryState, Paper } from "@lumora/shared";
-import { type PointerEvent as ReactPointerEvent, useEffect, useMemo, useRef, useState } from "react";
+import { type CSSProperties, type PointerEvent as ReactPointerEvent, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { useSearchSnippets } from "../hooks/useSearchSnippets";
 import { resolveVirtualListRange } from "../lib/listVirtualization";
 import { getCollectionOptions, type CollectionOption } from "../lib/libraryActions";
 import type { PaperSelectionMode } from "../lib/paperSelection";
-import { collapseCjkSpaces, splitSnippet, type PaperSearchMeta, type SearchMatchedField } from "../lib/searchIndex";
+import { collapseCjkSpaces, splitSnippet, type PaperSearchMeta, type LibrarySearchResults, type SearchMatchedField } from "../lib/searchIndex";
 import { emptyFileAssets, getFileIndex } from "../lib/libraryIndexes";
 
 const matchedFieldLabels: Record<SearchMatchedField, string> = {
@@ -52,6 +53,7 @@ type PaperContextMenu = {
 
 const columnWidthsKey = "lumora:documents-column-widths";
 const paperRowHeight = 34;
+const searchRowHeight = 44;
 const paperTableHeaderHeight = 29;
 const paperRowOverscan = 12;
 const dateFormatter = new Intl.DateTimeFormat(undefined, { year: "2-digit", month: "2-digit", day: "2-digit" });
@@ -68,7 +70,7 @@ const paperColumns: PaperColumn[] = [
 type PaperListProps = {
   state: LibraryState;
   papers: Paper[];
-  searchMeta?: Map<string, PaperSearchMeta>;
+  searchMeta?: LibrarySearchResults;
   selectedPaperId?: string;
   selectedPaperIds: ReadonlySet<string>;
   selectedCollectionId: string;
@@ -137,17 +139,28 @@ export function PaperList({
     () => paperColumns.reduce((total, column) => total + columnWidths[column.key], 0),
     [columnWidths]
   );
+  // Match the two-line search rows to the virtual spacers, including when
+  // their snippets arrive after the ranking.
+  const rowHeight = searchMeta ? searchRowHeight : paperRowHeight;
+  useLayoutEffect(() => {
+    if (tableWrapRef.current) tableWrapRef.current.scrollTop = 0;
+    setTableViewport((prev) => prev.scrollTop ? { ...prev, scrollTop: 0 } : prev);
+  }, [searchMeta?.query, selectedCollectionId]);
   const virtualRange = useMemo(() => resolveVirtualListRange(
     sortedPapers.length,
     tableViewport.scrollTop,
     tableViewport.height,
     {
-      itemHeight: paperRowHeight,
+      itemHeight: rowHeight,
       leadingHeight: paperTableHeaderHeight,
       overscanItems: paperRowOverscan
     }
-  ), [sortedPapers.length, tableViewport]);
-  const visiblePapers = sortedPapers.slice(virtualRange.start, virtualRange.end);
+  ), [sortedPapers.length, tableViewport, rowHeight]);
+  const visiblePapers = useMemo(
+    () => sortedPapers.slice(virtualRange.start, virtualRange.end),
+    [sortedPapers, virtualRange.start, virtualRange.end]
+  );
+  const snippets = useSearchSnippets(searchMeta, visiblePapers);
   const collectionOptions = useMemo(() => getCollectionOptions(state.collections), [state.collections]);
 
   useEffect(() => {
@@ -379,7 +392,7 @@ export function PaperList({
         tabIndex={0}
         aria-label="Documents list"
         onScroll={(event) => {
-          const scrollTop = event.currentTarget.scrollTop;
+          const scrollTop = Math.floor(event.currentTarget.scrollTop / rowHeight) * rowHeight;
           setTableViewport((current) => current.scrollTop === scrollTop ? current : { ...current, scrollTop });
         }}
       >
@@ -391,7 +404,7 @@ export function PaperList({
         ) : (
           <table
             className={resizingColumn ? "paper-table resizing-columns" : "paper-table"}
-            style={{ minWidth: tableMinWidth }}
+            style={{ minWidth: tableMinWidth, "--paper-row-height": `${rowHeight}px` } as CSSProperties}
             role="grid"
             aria-multiselectable="true"
           >
@@ -425,6 +438,7 @@ export function PaperList({
                 </tr>
               )}
               {visiblePapers.map((paper) => {
+                const hit = searchMeta?.byId.get(paper.id);
                 const isPaperPdf = (file: FileAsset) =>
                   file.paperId === paper.id
                   && !file.deletedAt
@@ -444,7 +458,7 @@ export function PaperList({
                   <PaperRow
                     key={paper.id}
                     paper={paper}
-                    searchMeta={searchMeta?.get(paper.id)}
+                    searchMeta={hit && { matchedFields: hit.matchedFields, snippet: snippets?.get(paper.id) ?? "" }}
                     fileAsset={anyPdf}
                     pdfState={pdfState}
                     active={selectedPaperIds.has(paper.id)}

@@ -13,9 +13,15 @@ export type SearchMatchedField = "arxiv" | "title" | "body" | "authors" | "notes
 export type SearchHit = {
   paperId: string;
   tier: number;
+  rowId: number;
   score: number;
   matchedFields: SearchMatchedField[];
-  snippet: string;
+};
+
+export type LibrarySearchResults = {
+  query: string;
+  hits: SearchHit[];
+  byId: Map<string, SearchHit>;
 };
 
 export type BodyIndexStatus = {
@@ -41,12 +47,17 @@ export type PaperSearchMeta = {
 export const SNIPPET_HIGHLIGHT_START = "\u0001";
 export const SNIPPET_HIGHLIGHT_END = "\u0002";
 
-const defaultSearchLimit = 200;
 const maxBodyPages = 300;
 const maxBodyChars = 600_000;
 
-export async function searchLibrary(query: string, limit = defaultSearchLimit): Promise<SearchHit[]> {
-  return invoke<SearchHit[]>("db_search_library", { query, limit });
+export async function searchLibrary(query: string): Promise<LibrarySearchResults> {
+  const hits = await invoke<SearchHit[]>("db_search_library", { query });
+  return { query, hits, byId: new Map(hits.map((hit) => [hit.paperId, hit])) };
+}
+
+export function loadSearchSnippets(query: string, hits: SearchHit[]) {
+  const rows = hits.map(({ paperId, rowId, tier }) => ({ paperId, rowId, tier }));
+  return invoke<Record<string, string>>("db_search_snippets", { query, rows });
 }
 
 export async function indexPaperBody(paperId: string, sha256: string, text: string): Promise<void> {

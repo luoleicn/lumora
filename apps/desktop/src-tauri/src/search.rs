@@ -2,6 +2,8 @@
 // design; entity writes in db.rs call into this module to keep the index
 // synchronous with the entities table.
 
+use rusqlite::OptionalExtension;
+use std::collections::HashMap;
 use tauri::AppHandle;
 
 // --- Library full-text search ------------------------------------------------
@@ -20,9 +22,30 @@ use tauri::AppHandle;
 
 const SEARCH_INDEX_VERSION: &str = "3";
 const SEARCH_INDEX_VERSION_META_KEY: &str = "searchIndexVersion";
+#[cfg(test)]
 const SEARCH_RESULT_LIMIT: u32 = 200;
 const SEARCH_BODY_MAX_CHARS: usize = 1_000_000;
 
+// Keep the complete, compact relevance order available to virtualized
+// lists. A snippet request refers to a row in a particular FTS table.
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct SearchRow {
+    paper_id: String,
+    tier: u8,
+    row_id: i64,
+}
+
+#[derive(Debug, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct RankedHit {
+    #[serde(flatten)]
+    row: SearchRow,
+    score: f64,
+    matched_fields: Vec<String>,
+}
+
+#[cfg(test)]
 #[derive(Debug, PartialEq, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct SearchHit {
@@ -282,23 +305,30 @@ fn build_arxiv_query(query: &str) -> Option<String> {
     }
 }
 
-fn search_library_rows(connection: &rusqlite::Connection, query: &str, limit: u32) -> Result<Vec<SearchHit>, String> {
-    let (Some(q_arxiv), Some(q_title), Some(q_body), Some(q_authors), Some(q_notes)) = (
-        build_arxiv_query(query),
-        build_fts_column_query(query, "title"),
-        build_fts_column_query(query, "body"),
-        build_fts_column_query(query, "authors"),
-        build_fts_column_query(query, "notes"),
-    ) else {
+fn column_queries(query: &str) -> Option<[String; 5]> {
+    Some([
+        build_arxiv_query(query)?,
+        build_fts_column_query(query, "title")?,
+        build_fts_column_query(query, "body")?,
+        build_fts_column_query(query, "authors")?,
+        build_fts_column_query(query, "notes")?,
+    ])
+}
+
+fn rank_library_rows(
+    connection: &rusqlite::Connection,
+    query: &str,
+    limit: Option<u32>,
+) -> Result<Vec<RankedHit>, String> {
+    let Some([q_arxiv, q_title, q_body, q_authors, q_notes]) = column_queries(query) else {
         return Ok(Vec::new());
     };
 
     // Strict tiering: a paper's tier is its highest-priority matching column
     // (arXiv ID > title > body > authors > notes); bm25 only orders within a tier. The
     // bare `score`/`fts_rowid` columns follow the MIN(tier) row per SQLite's
-    // documented bare-column-with-MIN semantics. Defer expensive snippets until
-    // after LIMIT: common terms otherwise generate snippets for the entire
-    // library, although only a small result window is returned.
+    // documented bare-column-with-MIN semantics. The desktop requests all
+    // matches so a collection can never lose rows to a global top-N cutoff.
     // Body hits live in search_body, which has no deleted flag of its own; the
     // IN-subquery (materialized once per query) scopes them to live papers.
     let sql = "WITH hits(paper_id, tier, score, fts_rowid) AS (
@@ -324,11 +354,8 @@ fn search_library_rows(connection: &rusqlite::Connection, query: &str, limit: u3
        ORDER BY tier ASC, score ASC
        LIMIT :limit";
 
-    // Both stages must see the same WAL snapshot, including during background
-    // sync. A rowid can otherwise be deleted or reused between rank and snippet.
-    let transaction = connection.unchecked_transaction().map_err(|error| error.to_string())?;
-    let mut statement = transaction.prepare_cached(sql).map_err(|error| error.to_string())?;
-    let ranked = statement
+    let mut statement = connection.prepare_cached(sql).map_err(|error| error.to_string())?;
+    let rows = statement
         .query_map(
             rusqlite::named_params! {
                 ":q_arxiv": q_arxiv,
@@ -336,52 +363,100 @@ fn search_library_rows(connection: &rusqlite::Connection, query: &str, limit: u3
                 ":q_body": q_body,
                 ":q_authors": q_authors,
                 ":q_notes": q_notes,
-                ":limit": limit,
+                ":limit": limit.map_or(-1, i64::from),
             },
             |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, i64>(1)?,
-                    row.get::<_, f64>(2)?,
-                    row.get::<_, i64>(3)?,
-                    row.get::<_, i64>(4)?,
-                ))
+                Ok(RankedHit {
+                    row: SearchRow {
+                        paper_id: row.get(0)?,
+                        tier: row.get(1)?,
+                        row_id: row.get(3)?,
+                    },
+                    score: row.get(2)?,
+                    matched_fields: decode_matched_mask(row.get(4)?),
+                })
             },
         )
-        .map_err(|error| error.to_string())?
-        .collect::<Result<Vec<_>, _>>()
         .map_err(|error| error.to_string())?;
-    drop(statement);
+    rows.collect::<Result<_, _>>().map_err(|error| error.to_string())
+}
 
-    let mut hits = Vec::with_capacity(ranked.len());
-    for (paper_id, tier, score, rowid, matched_mask) in ranked {
-        let (snippet_sql, column_query) = match tier {
-            0 => ("SELECT snippet(search_index, 4, char(1), char(2), '…', 14)
-                   FROM search_index WHERE rowid = ?1 AND search_index MATCH ?2", &q_arxiv),
-            1 => ("SELECT snippet(search_index, 1, char(1), char(2), '…', 14)
-                   FROM search_index WHERE rowid = ?1 AND search_index MATCH ?2", &q_title),
-            2 => ("SELECT snippet(search_body, 1, char(1), char(2), '…', 14)
-                   FROM search_body WHERE rowid = ?1 AND search_body MATCH ?2", &q_body),
-            3 => ("SELECT snippet(search_index, 2, char(1), char(2), '…', 14)
-                   FROM search_index WHERE rowid = ?1 AND search_index MATCH ?2", &q_authors),
-            _ => ("SELECT snippet(search_index, 3, char(1), char(2), '…', 14)
-                   FROM search_index WHERE rowid = ?1 AND search_index MATCH ?2", &q_notes),
+// Ranking and visible snippets can span a sync or reindex. Validate both
+// identity and match in the new snapshot so a reused rowid cannot leak
+// another paper's text. A stale row just has no snippet.
+fn load_snippets(
+    connection: &rusqlite::Connection,
+    query: &str,
+    rows: &[SearchRow],
+) -> Result<HashMap<String, String>, String> {
+    let mut snippets = HashMap::new();
+    let Some(queries) = column_queries(query) else {
+        return Ok(snippets);
+    };
+    let transaction = connection.unchecked_transaction().map_err(|e| e.to_string())?;
+    for row in rows {
+        let Some(q) = queries.get(row.tier as usize) else {
+            continue;
         };
-        let snippet = transaction
-            .prepare_cached(snippet_sql)
-            .map_err(|error| error.to_string())?
-            .query_row(rusqlite::params![rowid, column_query], |row| row.get(0))
-            .map_err(|error| error.to_string())?;
-        hits.push(SearchHit {
-            paper_id,
-            tier: tier as u8,
-            score,
-            matched_fields: decode_matched_mask(matched_mask),
-            snippet,
-        });
+        let (sql, column) = if row.tier == 2 {
+            // The entities primary key avoids scanning all metadata per body.
+            (
+                "SELECT snippet(search_body, ?4, char(1), char(2), '…', 14)
+              FROM search_body WHERE rowid = ?1 AND paper_id = ?2 AND search_body MATCH ?3
+              AND EXISTS (SELECT 1 FROM entities WHERE entity_type = 'paper'
+                          AND id = ?2 AND deleted_at IS NULL)",
+                1,
+            )
+        } else {
+            let column = match row.tier {
+                0 => 4, // arXiv
+                1 => 1, // title
+                3 => 2, // authors
+                4 => 3, // notes
+                _ => continue,
+            };
+            (
+                "SELECT snippet(search_index, ?4, char(1), char(2), '…', 14)
+              FROM search_index WHERE rowid = ?1 AND paper_id = ?2 AND deleted = 0
+              AND search_index MATCH ?3",
+                column,
+            )
+        };
+        let value: Option<String> = transaction
+            .prepare_cached(sql)
+            .map_err(|e| e.to_string())?
+            .query_row(rusqlite::params![row.row_id, row.paper_id, q, column], |r| r.get(0))
+            .optional()
+            .map_err(|e| e.to_string())?;
+        if let Some(value) = value {
+            snippets.insert(row.paper_id.clone(), value);
+        }
     }
-    transaction.commit().map_err(|error| error.to_string())?;
-    Ok(hits)
+    transaction.commit().map_err(|e| e.to_string())?;
+    Ok(snippets)
+}
+
+#[cfg(test)]
+fn search_library_rows(
+    connection: &rusqlite::Connection,
+    query: &str,
+    limit: u32,
+) -> Result<Vec<SearchHit>, String> {
+    let ranked = rank_library_rows(connection, query, Some(limit))?;
+    let (rows, fields): (Vec<_>, Vec<_>) =
+        ranked.into_iter().map(|r| (r.row, (r.score, r.matched_fields))).unzip();
+    let mut snippets = load_snippets(connection, query, &rows)?;
+    Ok(rows
+        .into_iter()
+        .zip(fields)
+        .map(|(row, (score, matched_fields))| SearchHit {
+            snippet: snippets.remove(&row.paper_id).unwrap_or_default(),
+            paper_id: row.paper_id,
+            tier: row.tier,
+            score,
+            matched_fields,
+        })
+        .collect())
 }
 
 pub(crate) fn sync_search_index_for_change(
@@ -423,7 +498,6 @@ pub(crate) fn sync_search_index_for_change(
 }
 
 pub(crate) fn refresh_paper_notes(connection: &rusqlite::Connection, paper_id: &str) -> Result<(), String> {
-    use rusqlite::OptionalExtension;
 
     let notes = aggregate_notes(connection, paper_id)?;
     let updated = connection
@@ -477,7 +551,6 @@ fn index_paper_body(connection: &rusqlite::Connection, paper_id: &str, sha256: &
 // Body hits are only visible through the metadata row's deleted filter, so a
 // paper whose body arrives before its search row (sync ordering) gets one here.
 fn ensure_search_index_row(connection: &rusqlite::Connection, paper_id: &str) -> Result<(), String> {
-    use rusqlite::OptionalExtension;
 
     let present: Option<i64> = connection
         .query_row("SELECT 1 FROM search_index WHERE paper_id = ?1", [paper_id], |row| row.get(0))
@@ -506,13 +579,31 @@ fn ensure_search_index_row(connection: &rusqlite::Connection, paper_id: &str) ->
 }
 
 #[tauri::command]
-pub(crate) async fn db_search_library(app: AppHandle, query: String, limit: Option<u32>) -> Result<Vec<SearchHit>, String> {
+pub(crate) async fn db_search_library(
+    app: AppHandle,
+    query: String,
+    limit: Option<u32>,
+) -> Result<Vec<RankedHit>, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let connection = crate::db::open_library_db(&app)?;
-        search_library_rows(&connection, &query, limit.unwrap_or(SEARCH_RESULT_LIMIT))
+        rank_library_rows(&connection, &query, limit)
     })
     .await
     .map_err(|error| format!("Search task failed: {error}"))?
+}
+
+#[tauri::command]
+pub(crate) async fn db_search_snippets(
+    app: AppHandle,
+    query: String,
+    rows: Vec<SearchRow>,
+) -> Result<HashMap<String, String>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let connection = crate::db::open_library_db(&app)?;
+        load_snippets(&connection, &query, &rows)
+    })
+    .await
+    .map_err(|error| format!("Snippet task failed: {error}"))?
 }
 
 #[tauri::command]
@@ -665,10 +756,47 @@ mod tests {
     }
 
     #[test]
+    fn ranking_is_complete_and_only_requested_snippets_are_loaded() {
+        let connection = test_connection();
+        populate_search_fixture(&connection, 250, 2);
+        let ranked = super::rank_library_rows(&connection, "learning", None).unwrap();
+        assert!(ranked.len() > 200);
+        let serialized = serde_json::to_value(&ranked[205]).unwrap();
+        assert!(serialized.get("snippet").is_none());
+        let row: super::SearchRow = serde_json::from_value(serialized).unwrap();
+        assert_eq!(row.paper_id, ranked[205].row.paper_id);
+        let snippets = super::load_snippets(&connection, "learning", std::slice::from_ref(&row)).unwrap();
+        assert_eq!(snippets.len(), 1);
+        assert!(snippets[&row.paper_id].contains('\u{1}'));
+        let mut stale = row;
+        stale.paper_id = "not-this-row".into();
+        assert!(super::load_snippets(&connection, "learning", &[stale])
+            .unwrap()
+            .is_empty());
+    }
+
+    #[test]
+    fn a_deleted_paper_cannot_supply_a_body_snippet_after_ranking() {
+        let connection = test_connection();
+        let paper = paper_json("one", "Title", &[]);
+        upsert_entity(&connection, "paper", "one", &paper, None);
+        index_paper_body(&connection, "one", "hash", "robotics").unwrap();
+        let row = super::rank_library_rows(&connection, "robot", None)
+            .unwrap()
+            .pop()
+            .unwrap()
+            .row;
+        upsert_entity(&connection, "paper", "one", &paper, Some("deleted"));
+        assert!(super::load_snippets(&connection, "robot", &[row]).unwrap().is_empty());
+    }
+
+    #[test]
     #[ignore = "manual performance comparison; optionally set LUMORA_BENCHMARK_DB to a read-only library"]
     fn benchmark_deferred_snippets() {
         let connection = match std::env::var("LUMORA_BENCHMARK_DB") {
-            Ok(path) => rusqlite::Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap(),
+            Ok(path) => {
+                rusqlite::Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap()
+            }
             Err(_) => {
                 let connection = test_connection();
                 populate_search_fixture(&connection, 637, 1_500);
@@ -681,6 +809,9 @@ mod tests {
             assert_eq!(search_library_rows(&connection, query, 200).unwrap(), expected);
             let mut eager = Vec::new();
             let mut deferred = Vec::new();
+            let mut rank_times = Vec::new();
+            let mut window_times = Vec::new();
+            let mut total = 0;
             for _ in 0..7 {
                 let start = std::time::Instant::now();
                 eager_snippet_search(&connection, query, 200);
@@ -688,10 +819,32 @@ mod tests {
                 let start = std::time::Instant::now();
                 search_library_rows(&connection, query, 200).unwrap();
                 deferred.push(start.elapsed());
+                let start = std::time::Instant::now();
+                let hits = super::rank_library_rows(&connection, query, None).unwrap();
+                rank_times.push(start.elapsed());
+                total = hits.len();
+                let window: Vec<_> = hits.into_iter().take(48).map(|hit| hit.row).collect();
+                let snippets = super::load_snippets(&connection, query, &window).unwrap();
+                window_times.push(start.elapsed());
+                for hit in expected.iter().take(48) {
+                    assert_eq!(snippets.get(&hit.paper_id), Some(&hit.snippet));
+                }
             }
-            eager.sort(); deferred.sort();
-            eprintln!("{query}: eager={:.2} ms, deferred={:.2} ms, equal results={}",
-                eager[3].as_secs_f64() * 1_000.0, deferred[3].as_secs_f64() * 1_000.0, expected.len());
+            eager.sort();
+            deferred.sort();
+            rank_times.sort();
+            window_times.sort();
+            eprintln!(
+                "{query}: all {total} ranked in {:.2} ms, including 48 snippets {:.2} ms",
+                rank_times[3].as_secs_f64() * 1_000.0,
+                window_times[3].as_secs_f64() * 1_000.0
+            );
+            eprintln!(
+                "{query}: eager={:.2} ms, deferred={:.2} ms, equal results={}",
+                eager[3].as_secs_f64() * 1_000.0,
+                deferred[3].as_secs_f64() * 1_000.0,
+                expected.len()
+            );
         }
     }
 

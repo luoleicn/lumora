@@ -7,6 +7,7 @@ type AppToolbarProps = {
   searchMode: "library" | "pdf";
   status?: string;
   onSearchChange: (value: string) => void;
+  pdfSearchPending?: boolean;
   pdfSearchTotalMatches?: number;
   pdfSearchActiveMatchIndex?: number;
   onPdfSearchNext?: () => void;
@@ -19,6 +20,7 @@ export function AppToolbar({
   searchMode,
   status,
   onSearchChange,
+  pdfSearchPending,
   pdfSearchTotalMatches = 0,
   pdfSearchActiveMatchIndex = -1,
   onPdfSearchNext,
@@ -43,6 +45,7 @@ export function AppToolbar({
         <PdfFindBar
           query={search}
           onQueryChange={onSearchChange}
+          pending={pdfSearchPending}
           totalMatches={pdfSearchTotalMatches}
           activeMatchIndex={pdfSearchActiveMatchIndex}
           onNextMatch={onPdfSearchNext ?? (() => {})}

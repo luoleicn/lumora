@@ -5,6 +5,7 @@ import { handleSearchEscape } from "../lib/searchKeyboard";
 type PdfFindBarProps = {
   query: string;
   onQueryChange: (value: string) => void;
+  pending?: boolean;
   totalMatches: number;
   activeMatchIndex: number; // 0-based; -1 when no matches or no query
   onNextMatch: () => void;
@@ -15,6 +16,7 @@ type PdfFindBarProps = {
 export function PdfFindBar({
   query,
   onQueryChange,
+  pending,
   totalMatches,
   activeMatchIndex,
   onNextMatch,
@@ -48,7 +50,7 @@ export function PdfFindBar({
   }
 
   const hasQuery = query.trim().length > 0;
-  const matchLabel = hasQuery
+  const matchLabel = pending && hasQuery ? "Searching…" : hasQuery
     ? totalMatches > 0
       ? activeMatchIndex >= 0
         ? `${activeMatchIndex + 1} of ${totalMatches}`

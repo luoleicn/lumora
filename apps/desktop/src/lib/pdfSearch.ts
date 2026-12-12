@@ -1,6 +1,7 @@
 import type { NormalizedRect } from "@lumora/shared";
 import type { PDFDocumentProxy } from "pdfjs-dist";
 import { normalizeRect } from "@lumora/shared";
+import { PdfResourceCache } from "./pdfResourceCache";
 
 // PDF text-layer search: walks the rendered DOM spans that react-pdf produces and
 // returns their bounding rects normalized to the page element. Using the DOM
@@ -34,6 +35,28 @@ export function previousPdfSearchMatchIndex(activeIndex: number, totalMatches: n
   return activeIndex <= 0 || activeIndex >= totalMatches ? totalMatches - 1 : activeIndex - 1;
 }
 
+// PDF.js proxies can refer to different versions of the same path. Assign a
+// weak identity and bound text retention across all open and closed documents.
+const documentIds = new WeakMap<PDFDocumentProxy, number>();
+let nextDocumentId = 0;
+const pageItems = new PdfResourceCache<string[]>(
+  (items) => items.reduce((total, item) => total + 2 * item.length + 24, 0),
+  8 * 1024 * 1024, 256
+);
+
+function searchableItems(document: PDFDocumentProxy, pageNumber: number) {
+  let id = documentIds.get(document);
+  if (!id) {
+    id = ++nextDocumentId;
+    documentIds.set(document, id);
+  }
+  return pageItems.get(`${id}:${pageNumber}`, async () => {
+    const page = await document.getPage(pageNumber);
+    const content = await page.getTextContent();
+    return content.items.flatMap((item) => "str" in item && typeof item.str === "string" ? [item.str] : []);
+  });
+}
+
 // Search the PDF text model rather than the rendered DOM. This keeps find-in-
 // document complete when only a small virtual window of pages is mounted.
 export async function findInPdfText(
@@ -52,14 +75,11 @@ export async function findInPdfText(
       return [];
     }
 
-    const page = await document.getPage(pageIndex + 1);
-    const content = await page.getTextContent();
+    const items = await searchableItems(document, pageIndex + 1);
+    if (shouldCancel()) return [];
     let pageMatchIndex = 0;
-    for (const item of content.items as Array<{ str?: unknown }>) {
-      if (typeof item.str !== "string") {
-        continue;
-      }
-      const count = countTextOccurrences(item.str, normalizedQuery);
+    for (const item of items) {
+      const count = countTextOccurrences(item, normalizedQuery);
       for (let occurrence = 0; occurrence < count; occurrence += 1) {
         targets.push({
           pageIndex,
@@ -171,4 +191,40 @@ export function findInPageTextLayer(
   }
 
   return matches;
+}
+
+// The native layer has one positioned span per word. Match the same collapsed
+// whitespace as the Poppler text cache, then map a phrase back to its boxes.
+// This also avoids walking and measuring the DOM on every zoom or remount.
+type WordBox = { text: string; left: number; top: number; width: number; height: number };
+
+export function nativeFindBoxes(words: WordBox[], query: string) {
+  const boxes: Array<Omit<WordBox, "text"> & { matchIndex: number }> = [];
+  const term = query.trim().toLowerCase().replace(/\s+/g, " ");
+  if (!term || !words.length) return boxes;
+  const tokens = words.map((word) => word.text.toLowerCase());
+  const text = tokens.join(" ");
+  let wordIndex = 0;
+  let start = 0;
+  let matchIndex = 0;
+  for (let pos = text.indexOf(term); pos !== -1; pos = text.indexOf(term, pos + term.length)) {
+    const end = pos + term.length;
+    while (wordIndex < words.length && start < end) {
+      const word = words[wordIndex];
+      const length = tokens[wordIndex].length;
+      if (start + length > pos && length) {
+        const from = Math.max(0, pos - start) / length;
+        const to = Math.min(length, end - start) / length;
+        boxes.push({
+          matchIndex, top: word.top, height: word.height,
+          left: word.left + from * word.width, width: (to - from) * word.width
+        });
+      }
+      if (start + length >= end) break;
+      start += length + 1;
+      wordIndex++;
+    }
+    matchIndex++;
+  }
+  return boxes;
 }

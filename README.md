@@ -23,7 +23,7 @@ Named after Lumos + Aurora, lumora is a **local-first** desktop literature manag
 
 ## Technology Stack
 
-- **Desktop shell**: Tauri v2 (Rust)
+- **Desktop shell**: Tauri 3 Alpha (Rust)
 - **Frontend**: React 19 + TypeScript + Vite 7, with `pdfjs-dist` / `react-pdf` for PDF rendering
 - **Local storage**: Native SQLite (`rusqlite`, bundled) and files on disk
 - **Cloud sync**: Qiniu Kodo (`qiniu-sdk`), with credentials stored in the system keychain (`keyring`)
@@ -43,16 +43,16 @@ docs                # Project website and sync protocol documentation
 - **Node.js ≥ 22**
 - **npm ≥ 11**
 - **Git** (to clone the repository)
-- **Stable Rust toolchain** (for `tauri dev` and native packaging) — install with [rustup](https://rustup.rs)
+- **Stable Rust ≥ 1.95** (for `tauri dev` and native packaging) — install with [rustup](https://rustup.rs)
 - **macOS**: Install Xcode Command Line Tools (`xcode-select --install`) for the C toolchain and WebKit. `rusqlite` uses bundled SQLite, so **no separate SQLite installation is required**.
-- **Ubuntu / Debian**: Install WebKitGTK and GTK development libraries, Secret Service support for credential storage, and packaging tools. `rusqlite` uses bundled SQLite, so **no separate SQLite installation is required**:
+- **Ubuntu / Debian**: Install GTK 4 development libraries, Secret Service support for credential storage, and packaging tools. `rusqlite` uses bundled SQLite, so **no separate SQLite installation is required**:
 
   ```bash
   sudo apt update
   sudo apt install -y \
-    libwebkit2gtk-4.1-dev libgtk-3-dev libsecret-1-dev librsvg2-dev \
+    libgtk-4-dev binutils libsecret-1-dev librsvg2-dev \
     build-essential pkg-config libdbus-1-dev libssl-dev patchelf file curl wget \
-    libxdo-dev libayatana-appindicator3-dev poppler-utils
+    libnss3 libgbm1 xdg-desktop-portal poppler-utils
   ```
 
   > `libsecret`, together with a Secret Service backend such as GNOME Keyring or KWallet, securely stores cloud sync credentials. Credential reads and writes fail if the desktop session has no running Secret Service.
@@ -152,9 +152,9 @@ npm run tauri:build:linux --workspace @lumora/desktop
 
 > `tauri:build` (used on macOS) specifies `--bundles app`, and `app` is not a valid Linux bundle type. Linux therefore uses the separate `tauri:build:linux` script (`--bundles deb,appimage`).
 
-The Linux build checks system development libraries and packaging tools before compiling. If it reports missing dependencies, run the Ubuntu / Debian installation command under **Prerequisites** and retry. Linker errors such as `unable to find library -lgtk-3` or `-lwebkit2gtk-4.1` also indicate missing development packages; runtime libraries and cached Cargo artifacts are not enough.
+Linux ships [Chromium Embedded Framework (CEF)](https://v3.tauri.app/develop/cef/). macOS keeps WKWebView and Windows keeps WebView2. The first Linux build downloads CEF into `~/.cache/tauri-cef`. Set `CEF_PATH` to use another directory. Allow several GB for extraction, compilation and packaging. The app needs X11 or XWayland and uses the desktop portal for file dialogs.
 
-If AppImage packaging reports `failed to run linuxdeploy`, rerun with `-- --verbose` to see the underlying error. The packaging tool may need to download an AppImage runtime from GitHub. If that download fails, download the matching architecture from the [official runtime releases](https://github.com/AppImage/type2-runtime/releases) and set `LDAI_RUNTIME_FILE=/absolute/path/to/runtime` when running the build; this is a [supported packaging option](https://github.com/linuxdeploy/linuxdeploy-plugin-appimage#optional-variables).
+Quit the previous version before upgrading. The first launch reuses `lumora.db` and PDFs on disk, imports storage, sync and workspace settings from WebKitGTK, and matches browser-only IndexedDB attachments by SHA-256. The old profile stays intact. Chromium stores its profile and attachments in `$XDG_DATA_HOME/com.lumora.desktop/cef` (under `~/.local/share` by default).
 
 The build targets the current machine's architecture by default. The following paths use x86_64 / amd64 as an example; the actual version and architecture in filenames depend on the build output:
 
@@ -175,9 +175,9 @@ chmod +x apps/desktop/src-tauri/target/release/bundle/appimage/lumora_*_amd64.Ap
 ./apps/desktop/src-tauri/target/release/bundle/appimage/lumora_*_amd64.AppImage
 ```
 
-You can also run `./apps/desktop/src-tauri/target/release/lumora` directly in a desktop session with the runtime dependencies above installed. Prefer an installer package or AppImage for distribution to other machines.
+Prefer the `.deb` on Ubuntu. It installs the Chromium sandbox helper. Keep the adjacent CEF files when running the build output directly. Development builds need user namespaces or a properly installed Chromium sandbox helper. With Google Chrome installed, run `export CHROME_DEVEL_SANDBOX=/opt/google/chrome/chrome-sandbox` before `tauri:dev` or `tauri:build:linux`. The helper must be owned by root with mode 4755. This option only affects the local build directory. Packages always ship the CEF helper.
 
-Linux package compatibility depends on system libraries such as glibc on the build host. To support older systems, build on the oldest system in your target range that provides WebKitGTK 4.1. The current Release workflow uses Ubuntu 22.04; see [Tauri AppImage limitations](https://v2.tauri.app/distribute/appimage/#limitations).
+AppImage may prompt for an AppArmor profile specific to its path. Moving it may require a new profile. Linux package compatibility depends on glibc and other libraries on the build host. The Release workflow uses Ubuntu 22.04.
 
 ### Windows (x64)
 

@@ -10,7 +10,7 @@
     "tauri:dev": "tauri dev",
     "tauri:build": "tauri build --bundles app",
     "pretauri:build:linux": "node ../../scripts/check-linux-build-deps.mjs",
-    "tauri:build:linux": "tauri build --bundles deb,appimage",
+    "tauri:build:linux": "node ../../scripts/build-linux.mjs",
     "tauri:build:windows": "tauri build --bundles msi,nsis",
     "typecheck": "tsc -b --noEmit",
     "test": "vitest run --passWithNoTests",
@@ -18,10 +18,10 @@
   },
   "dependencies": {
     "@lumora/shared": "0.1.0",
-    "@tauri-apps/api": "^2.6.0",
-    "@tauri-apps/plugin-dialog": "^2.7.1",
-    "@tauri-apps/plugin-process": "2.3.1",
-    "@tauri-apps/plugin-updater": "2.10.1",
+    "@tauri-apps/api": "3.0.0-alpha.3",
+    "@tauri-apps/plugin-dialog": "3.0.0-alpha.4",
+    "@tauri-apps/plugin-process": "3.0.0-alpha.3",
+    "@tauri-apps/plugin-updater": "3.0.0-alpha.3",
     "lucide-react": "^0.468.0",
     "pdfjs-dist": "5.4.296",
     "react": "^19.1.0",
@@ -29,7 +29,7 @@
     "react-pdf": "^10.0.1"
   },
   "devDependencies": {
-    "@tauri-apps/cli": "^2.6.2",
+    "@tauri-apps/cli": "3.0.0-alpha.6",
     "@types/react": "^19.1.8",
     "@types/react-dom": "^19.1.6",
     "@vitejs/plugin-react": "^4.6.0",

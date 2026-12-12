@@ -1,3 +1,4 @@
+import { PdfResourceCache, type PdfRequest } from "./pdfResourceCache";
 import { invoke } from "@tauri-apps/api/core";
 import type { PdfRenderPolicy } from "./pdfRenderPolicy";
 import type { PdfSearchTarget } from "./pdfSearch";
@@ -31,10 +32,8 @@ export type NativePdfLink = {
   target: NativePdfLinkTarget;
 };
 
-const pendingPageRenders = new Map<string, Promise<Uint8Array>>();
-const pageRenderQueue: Array<() => void> = [];
-const maxConcurrentPageRenders = 2;
-let activePageRenders = 0;
+const pageImages = new PdfResourceCache<Blob>((image) => image.size, 48 * 1024 * 1024, 48);
+const pageText = new PdfResourceCache<string>((text) => text.length * 2, 8 * 1024 * 1024, 64);
 
 export function shouldUseNativePdfRenderer(policy: PdfRenderPolicy): boolean {
   return policy.tier.startsWith("linux-");
@@ -110,38 +109,22 @@ export function decodeNativePdfDocumentInfo(value: unknown): NativePdfDocumentIn
   return { sessionId: value.sessionId, pages };
 }
 
-export async function renderNativePdfPage(
+export function renderNativePdfPage(
   sessionId: string,
   pageNumber: number,
-  pixelWidth: number
-): Promise<Uint8Array> {
-  const normalizedWidth = normalizeNativePdfPixelWidth(pixelWidth);
-  const key = `${sessionId}:${pageNumber}:${normalizedWidth}`;
-  const existing = pendingPageRenders.get(key);
-  if (existing) {
-    return existing;
-  }
-
-  const request = schedulePageRender(async () => {
-    const buffer = await invoke<ArrayBuffer>("native_pdf_render_page", {
-      sessionId,
-      pageNumber,
-      pixelWidth: normalizedWidth
-    });
-    return new Uint8Array(buffer);
-  });
-  pendingPageRenders.set(key, request);
-  const clearPending = () => {
-    if (pendingPageRenders.get(key) === request) {
-      pendingPageRenders.delete(key);
-    }
-  };
-  void request.then(clearPending, clearPending);
-  return request;
+  pixelWidth: number,
+  request?: PdfRequest
+): Promise<Blob> {
+  const width = normalizeNativePdfPixelWidth(pixelWidth);
+  return pageImages.get(`${sessionId}:${pageNumber}:${width}`, async () => {
+    const buffer = await invoke<ArrayBuffer>("native_pdf_render_page", { sessionId, pageNumber, pixelWidth: width });
+    return new Blob([buffer], { type: "image/png" });
+  }, request);
 }
 
-export function loadNativePdfPageText(sessionId: string, pageNumber: number): Promise<string> {
-  return invoke<string>("native_pdf_page_text", { sessionId, pageNumber });
+export function loadNativePdfPageText(sessionId: string, pageNumber: number, request?: PdfRequest): Promise<string> {
+  return pageText.get(`${sessionId}:${pageNumber}`,
+    () => invoke<string>("native_pdf_page_text", { sessionId, pageNumber }), request);
 }
 
 export function findInNativePdfText(sessionId: string, query: string): Promise<PdfSearchTarget[]> {
@@ -153,23 +136,6 @@ export function normalizeNativePdfPixelWidth(pixelWidth: number): number {
     return 1024;
   }
   return Math.min(8192, Math.max(256, Math.round(pixelWidth)));
-}
-
-function schedulePageRender<T>(task: () => Promise<T>): Promise<T> {
-  return new Promise<T>((resolve, reject) => {
-    const run = () => {
-      activePageRenders += 1;
-      void task().then(resolve, reject).finally(() => {
-        activePageRenders -= 1;
-        pageRenderQueue.shift()?.();
-      });
-    };
-    if (activePageRenders < maxConcurrentPageRenders) {
-      run();
-    } else {
-      pageRenderQueue.push(run);
-    }
-  });
 }
 
 function decodeNativePdfLink(value: unknown, pageCount: number): NativePdfLink | undefined {

@@ -9,6 +9,10 @@ mod cloud_sync;
 mod db;
 mod duplicates;
 mod file_storage;
+#[cfg(target_os = "linux")]
+mod linux_cef;
+#[cfg(target_os = "linux")]
+mod linux_profile;
 mod macos;
 mod menu;
 mod mendeley;
@@ -32,7 +36,16 @@ fn complete_app_exit(app: tauri::AppHandle) {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    let context = tauri::generate_context!();
+    #[cfg(target_os = "linux")]
+    let runtime = linux_profile::runtime(&context.config().identifier);
+    #[cfg(not(target_os = "linux"))]
+    let runtime = tauri_runtime_wry::Wry::default();
+
+    #[cfg(target_os = "linux")]
+    let startup = linux_cef::Startup::begin();
     let app = tauri::Builder::default()
+        .runtime(runtime)
         .setup(|app| {
             #[cfg(desktop)]
             app.handle().plugin(
@@ -62,6 +75,10 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             ping,
             complete_app_exit,
+            #[cfg(target_os = "linux")]
+            linux_profile::legacy_webkit_profile,
+            #[cfg(target_os = "linux")]
+            linux_profile::legacy_webkit_attachment,
             system::linux_graphics_capability,
             native_pdf::native_pdf_open_path,
             native_pdf::native_pdf_stage_chunk,
@@ -90,6 +107,7 @@ pub fn run() {
             db::db_get_meta,
             db::db_set_meta,
             search::db_search_library,
+            search::db_search_snippets,
             search::db_index_paper_body,
             search::db_search_index_status,
             proxy::proxy_settings,
@@ -115,8 +133,11 @@ pub fn run() {
             cloud_sync::qiniu_sync_library,
             duplicates::cleanup_duplicate_downloads
         ])
-        .build(tauri::generate_context!())
+        .build(context)
         .expect("error while building lumora");
+
+    #[cfg(target_os = "linux")]
+    startup.finish(&app);
 
     app.run(|app, event| {
         if let tauri::RunEvent::ExitRequested { code: None, api, .. } = event {

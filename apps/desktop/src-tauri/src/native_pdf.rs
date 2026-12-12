@@ -1,3 +1,5 @@
+mod find;
+
 #[cfg(target_os = "linux")]
 use lopdf::{
     Dictionary as PdfDictionary, Document as PdfDocument, LoadOptions as PdfLoadOptions,
@@ -254,42 +256,7 @@ pub(crate) async fn native_pdf_search(
 ) -> Result<Vec<NativePdfSearchTarget>, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let pdf_path = session_path(&session_id)?;
-        let query = query.trim().to_lowercase();
-        if query.is_empty() || query.chars().count() > 256 {
-            return Ok(Vec::new());
-        }
-        let output = std::process::Command::new("pdftotext")
-            .arg("-layout")
-            .arg(&pdf_path)
-            .arg("-")
-            .output()
-            .map_err(|error| format!("Native PDF search service is unavailable: {error}"))?;
-        if !output.status.success() {
-            return Err(format!(
-                "Native PDF search failed: {}",
-                String::from_utf8_lossy(&output.stderr).trim()
-            ));
-        }
-        let text = String::from_utf8_lossy(&output.stdout);
-        let mut targets = Vec::new();
-        for (page_index, page_text) in text.split('\x0c').enumerate() {
-            let page_text = page_text.to_lowercase();
-            let mut search_from = 0;
-            let mut page_match_index = 0;
-            while search_from < page_text.len() {
-                let Some(position) = page_text[search_from..].find(&query) else {
-                    break;
-                };
-                targets.push(NativePdfSearchTarget {
-                    page_index,
-                    page_match_index,
-                    key: format!("native-pdf-search-target-{page_index}-{page_match_index}"),
-                });
-                page_match_index += 1;
-                search_from += position + query.len();
-            }
-        }
-        Ok(targets)
+        find::search(&session_id, &pdf_path, &query)
     })
     .await
     .map_err(|error| format!("Native PDF search task failed: {error}"))?

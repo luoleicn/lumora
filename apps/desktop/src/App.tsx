@@ -21,7 +21,7 @@ import { ShortcutsHelpModal } from "./components/ShortcutsHelpModal";
 import { AboutModal } from "./components/AboutModal";
 import { NotebookPanel } from "./components/NotebookPanel";
 import { PaperList } from "./components/PaperList";
-import { PdfReader, type PdfReaderViewState, type PdfSearchNavHandle } from "./components/PdfReader";
+import { PdfReader, type PdfReaderViewState, type PdfSearchNavHandle, type PdfSearchState } from "./components/PdfReader";
 import { SyncPanel } from "./components/SyncPanel";
 import { SyncSettingsModal } from "./components/SyncSettingsModal";
 import { createId } from "./lib/id";
@@ -72,8 +72,7 @@ import {
   mapHitsToPapers,
   planBodyBackfill,
   searchLibrary,
-  type PaperSearchMeta,
-  type SearchHit
+  type LibrarySearchResults
 } from "./lib/searchIndex";
 import { buildArxivPaper, formatFileSize, normalizeArxivId } from "./lib/arxivFiles";
 import { fetchArxivMetadataById } from "./lib/syncClient";
@@ -252,9 +251,9 @@ export default function App() {
     return new Set(activeTab?.kind === "paper" ? [activeTab.id] : []);
   });
   const [search, setSearch] = useState("");
-  const [searchHits, setSearchHits] = useState<SearchHit[]>();
+  const [searchResults, setSearchResults] = useState<LibrarySearchResults>();
   const [pdfSearchQuery, setPdfSearchQuery] = useState("");
-  const [pdfSearchState, setPdfSearchState] = useState({ totalMatches: 0, activeMatchIndex: -1 });
+  const [pdfSearchState, setPdfSearchState] = useState<PdfSearchState>({ totalMatches: 0, activeMatchIndex: -1 });
   const backfillRunningRef = useRef(false);
   const [fileDataById, setFileDataById] = useState<Record<string, Uint8Array>>({});
   const [fileStorageModalOpen, setFileStorageModalOpen] = useState(false);
@@ -639,72 +638,38 @@ export default function App() {
       });
   }, [library.papers, library.collections, library.paperCollections, fileIndex, membershipIndex, selectedAuthor, selectedCollectionId, selectedTag, recentlyAddedCutoff]);
 
-  // A non-empty query searches the whole library via the FTS index; clearing it
-  // restores the filtered view. Adding selectedCollectionId to the deps re-runs
-  // the debounced fetch when the user clicks a different folder while a query is
-  // active, so the frontend filter in displayedPapers can rescope results.
+  // A ranking holds all matches. Folder changes reuse it immediately and
+  // only the visible window incurs FTS snippet work.
+  const query = search.trim();
   useEffect(() => {
-    const query = search.trim();
     if (!query) {
-      setSearchHits(undefined);
-      return undefined;
+      setSearchResults(undefined);
+      return;
     }
-
     let cancelled = false;
     const timer = window.setTimeout(() => {
-      searchLibrary(query)
-        .then((hits) => {
-          if (!cancelled) {
-            setSearchHits(hits);
-          }
-        })
-        .catch((error) => {
-          if (!cancelled) {
-            setSearchHits([]);
-            setStatus(`Search failed: ${error}`);
-          }
-        });
-    }, 200);
-
+      void searchLibrary(query).then((results) => {
+        if (!cancelled) setSearchResults(results);
+      }).catch((error) => {
+        if (!cancelled) {
+          setSearchResults({ query, hits: [], byId: new Map() });
+          setStatus(`Search failed: ${error}`);
+        }
+      });
+    }, 120);
     return () => {
       cancelled = true;
       window.clearTimeout(timer);
     };
-  }, [search, selectedCollectionId]);
+  }, [query]);
 
-  const searchActive = search.trim().length > 0;
+  const activeResults = query ? searchResults : undefined;
   const displayedPapers = useMemo(() => {
-    if (!searchActive || !searchHits) {
-      return filteredPapers;
-    }
-    const hitsToPapers = mapHitsToPapers(searchHits, library.papers);
-    // Scope search results to the selected folder and its descendants when a
-    // real collection is selected. Virtual collections ("all", "favorites",
-    // etc.) are identified by their fixed string IDs and always show all hits.
-    const isRealCollection = selectedCollectionId !== "all"
-      && selectedCollectionId !== "recently_added"
-      && selectedCollectionId !== "favorites"
-      && selectedCollectionId !== "unsorted"
-      && selectedCollectionId !== "trash";
-    if (!isRealCollection) {
-      return hitsToPapers;
-    }
-    const collectionIds = getCollectionAndDescendantIds(library.collections, selectedCollectionId);
-    const paperIdsInCollection = new Set(
-      library.paperCollections
-        .filter((pc) => !pc.deletedAt && collectionIds.has(pc.collectionId))
-        .map((pc) => pc.paperId)
-    );
-    return hitsToPapers.filter((paper) => paperIdsInCollection.has(paper.id));
-  }, [filteredPapers, library.papers, library.collections, library.paperCollections, searchActive, searchHits, selectedCollectionId]);
-  const searchMetaByPaperId = useMemo(() => {
-    if (!searchActive || !searchHits) {
-      return undefined;
-    }
-    return new Map<string, PaperSearchMeta>(
-      searchHits.map((hit) => [hit.paperId, { matchedFields: hit.matchedFields, snippet: hit.snippet }])
-    );
-  }, [searchActive, searchHits]);
+    if (!activeResults) return filteredPapers;
+    // Real folders include descendants. Smart views keep whole-library search.
+    const inFolder = library.collections.some((c) => !c.deletedAt && c.id === selectedCollectionId);
+    return mapHitsToPapers(activeResults.hits, inFolder ? filteredPapers : library.papers);
+  }, [filteredPapers, library.papers, library.collections, activeResults, selectedCollectionId]);
 
   // Body-text backfill: extract and index the full text of any local PDF whose
   // sha256 is not in the search index yet. Depending on `library.fileAssets`
@@ -799,9 +764,9 @@ export default function App() {
     }
     setPaperSelection((current) => reconcilePaperSelection(
       current,
-      filteredPapers.map((paper) => paper.id)
+      displayedPapers.map((paper) => paper.id)
     ));
-  }, [activeWorkspaceTab.kind, filteredPapers]);
+  }, [activeWorkspaceTab.kind, displayedPapers]);
 
   // Clear PDF search when switching away from a paper tab; carry the library
   // search query over to PDF find when opening a paper tab.
@@ -1495,9 +1460,10 @@ export default function App() {
     if (activeTab.kind !== "documents") {
       return false;
     }
+    if (query && searchResults?.query !== query) return true;
     setPaperSelection((current) => selectAllPapers(
       current,
-      filteredPapers.map((paper) => paper.id)
+      displayedPapers.map((paper) => paper.id)
     ));
     return true;
   }
@@ -1785,6 +1751,7 @@ export default function App() {
         searchMode={searchMode}
         status={status}
         onSearchChange={searchMode === "library" ? setSearch : setPdfSearchQuery}
+        pdfSearchPending={pdfSearchState.pending}
         pdfSearchTotalMatches={pdfSearchState.totalMatches}
         pdfSearchActiveMatchIndex={pdfSearchState.activeMatchIndex}
         onPdfSearchNext={() => pdfSearchNavRef.current?.goToNextFindMatch()}
@@ -1871,7 +1838,7 @@ export default function App() {
                         onRetryAnnotations={() => void ensureAnnotationsLoaded(tab.kind === "paper" ? tab.paperId : undefined).catch(() => {})}
                         library={library}
                         filteredPapers={displayedPapers}
-                        searchMeta={searchMetaByPaperId}
+                        searchMeta={activeResults}
                         selectedPaperId={selectedPaperId}
                         selectedPaperIds={selectedPaperIds}
                         selectedCollectionId={selectedCollectionId}
@@ -2355,7 +2322,7 @@ function WorkspaceTabContent({
   onRetryAnnotations: () => void;
   library: LibraryState;
   filteredPapers: Paper[];
-  searchMeta?: Map<string, PaperSearchMeta>;
+  searchMeta?: LibrarySearchResults;
   selectedPaperId?: string;
   selectedPaperIds: ReadonlySet<string>;
   selectedCollectionId: string;
@@ -2363,7 +2330,7 @@ function WorkspaceTabContent({
   fileStorageDirectory?: string;
   pdfViewStates: Record<string, PdfReaderViewState>;
   pdfSearchQuery?: string;
-  onPdfSearchUpdate?: (state: { totalMatches: number; activeMatchIndex: number }) => void;
+  onPdfSearchUpdate?: (state: PdfSearchState) => void;
   pdfSearchNavRef?: React.MutableRefObject<PdfSearchNavHandle | null>;
   onSelectPaper: (paperId: string, mode?: PaperSelectionMode) => void;
   onSelectAllPapers: () => void;

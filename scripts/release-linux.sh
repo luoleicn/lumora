@@ -10,10 +10,10 @@
 # Prerequisites:
 #   - Rust stable toolchain
 #   - Node.js 22+, npm 11+
-#   - System libs for Tauri/WebKitGTK + packaging (see README "Ubuntu / Debian"):
-#       libwebkit2gtk-4.1-dev libgtk-3-dev libsecret-1-dev librsvg2-dev
+#   - System libs for Tauri/Chromium CEF + packaging (see README "Ubuntu / Debian"):
+#       libgtk-4-dev binutils libsecret-1-dev librsvg2-dev
 #       build-essential pkg-config libdbus-1-dev libssl-dev patchelf file curl wget
-#       libxdo-dev libayatana-appindicator3-dev poppler-utils
+#       libnss3 libgbm1 xdg-desktop-portal poppler-utils
 #   - GITHUB_TOKEN env var (GitHub personal access token with repo scope)
 #
 # What it does:
@@ -249,7 +249,7 @@ Linux desktop build (x86_64 / amd64).
 - **$APPIMAGE_NAME** — portable AppImage (\`chmod +x <file> && ./<file>\`)
 
 ### Notes
-- Requires a desktop session with WebKitGTK; the \`.deb\` declares its runtime deps.
+- Requires X11 or XWayland and GTK 4. The \`.deb\` declares its runtime deps.
 - Cloud-sync secrets are stored via Secret Service (GNOME Keyring / KWallet).
 - Built from $(git -C "$PROJECT_DIR" rev-parse --short HEAD).
 "

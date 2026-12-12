@@ -37,7 +37,7 @@ function state(papers: Paper[], fileAssets: FileAsset[]): LibraryState {
 }
 
 function hit(paperId: string): SearchHit {
-  return { paperId, tier: 1, score: -1, matchedFields: ["title"], snippet: "" };
+  return { paperId, tier: 1, rowId: 1, score: -1, matchedFields: ["title"] };
 }
 
 describe("planBodyBackfill", () => {

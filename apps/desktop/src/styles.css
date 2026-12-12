@@ -1069,7 +1069,7 @@ body.workspace-tab-pointer-dragging * {
 
 .paper-table td {
   overflow: hidden;
-  height: 34px;
+  height: var(--paper-row-height, 34px);
   border-bottom: 1px solid #edf0f3;
   color: #30363d;
   padding: 0 8px;
@@ -1526,6 +1526,11 @@ body.paper-pointer-dragging * {
   flex: 1;
   overflow: auto;
   padding: 14px 14px 30px;
+}
+
+/* Keep the first native render at the final width as page metrics arrive. */
+.reader[data-pdf-renderer^="native-"] .pdf-scroll {
+  scrollbar-gutter: stable;
 }
 
 .page-shell {

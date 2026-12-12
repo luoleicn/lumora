@@ -129,7 +129,7 @@
           <h3>双渲染引擎</h3>
           <ul>
             <li>macOS 与 Windows 使用 PDF.js 渲染</li>
-            <li>Linux 走 Rust 原生渲染，底层调用 poppler，规避 WebKitGTK 的性能问题</li>
+            <li>Linux 使用 Chromium CEF 显示界面，Rust 调用 Poppler 渲染 PDF 页面</li>
             <li>两条路径都有真实文本层，选中、复制、批注、查找一致可用</li>
           </ul>
         </div>
@@ -318,7 +318,7 @@
           <ul>
             <li>在 Documents 列表页，<kbd>⌘F</kbd> 聚焦库内搜索框</li>
             <li>在论文阅读页，<kbd>⌘F</kbd> 打开文档内查找</li>
-            <li><kbd>Esc</kbd> 清空搜索，输入有 200 毫秒去抖，边打边出结果不卡</li>
+            <li><kbd>Esc</kbd> 清空搜索，输入停顿 120 毫秒后检索，按可见范围加载摘要</li>
           </ul>
         </div>
       </div>
@@ -528,7 +528,7 @@
               <td>.deb 与 AppImage</td>
               <td>原生 poppler 渲染</td>
               <td>Secret Service</td>
-              <td>需 WebKitGTK 与 libsecret；按显卡等级分级的渲染策略；需安装 poppler-utils</td>
+              <td>内置 Chromium CEF，需 GTK 4、X11 或 XWayland、libsecret 与 poppler-utils</td>
             </tr>
             <tr>
               <td>Windows</td>
@@ -550,7 +550,7 @@
         <h2 style="font-size:clamp(22px,3vw,30px)">底层用了什么</h2>
       </div>
       <div class="tech">
-        <span class="chip">Tauri v2</span>
+        <span class="chip">Tauri 3 Alpha</span>
         <span class="chip">Rust</span>
         <span class="chip">React</span>
         <span class="chip">TypeScript</span>

@@ -24,7 +24,7 @@ describe("PDF render policy", () => {
   it("starts Linux with a safe budget until its graphics probe completes", () => {
     expect(buildPdfRenderPolicy({
       platform: "Linux x86_64",
-      userAgent: "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/620.1",
+      userAgent: "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/154.0.0.0 Safari/537.36",
       isLegacyWebKit: false
     })).toEqual({
       tier: "linux-unknown",
@@ -75,7 +75,7 @@ describe("PDF render policy", () => {
     });
   });
 
-  it("always keeps Linux on its native renderer policy even with legacy WebKitGTK", () => {
+  it("keeps Linux on Poppler independently of the browser feature probe", () => {
     expect(buildPdfRenderPolicy({
       platform: "Linux x86_64",
       isLegacyWebKit: true,

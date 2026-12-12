@@ -39,7 +39,7 @@ const legacyWebKitPolicy: PdfRenderPolicy = {
 const linuxPolicies: Record<LinuxGraphicsTier, PdfRenderPolicy> = {
   discrete: {
     tier: "linux-discrete",
-    // Pages are rasterized by Poppler outside WebKitGTK, so a discrete GPU
+    // Pages are rasterized by Poppler outside Chromium, so a discrete GPU
     // machine can afford the same backing-store budget as modern macOS.
     // Fractional caps below the display DPR blur HiDPI text on upscale.
     maxDevicePixelRatio: 2,
@@ -72,12 +72,8 @@ const linuxPolicies: Record<LinuxGraphicsTier, PdfRenderPolicy> = {
 
 let detectedPolicyPromise: Promise<PdfRenderPolicy> | undefined;
 
-/**
- * Linux Tauri uses WebKitGTK, whose canvas/font path has a materially different
- * performance profile from WKWebView on macOS. Capability detection alone is
- * insufficient because current WebKitGTK implements modern JavaScript APIs but
- * may still be running its graphics stack on the CPU.
- */
+// Linux keeps the Poppler path under CEF. Page resolution and prefetching
+// depend on graphics capacity independently of browser feature detection.
 export function buildPdfRenderPolicy(environment: PdfRenderEnvironment): PdfRenderPolicy {
   if (isLinux(environment.platform, environment.userAgent)) {
     return linuxPolicies[environment.linuxGraphicsTier ?? "unknown"];
@@ -133,11 +129,7 @@ export async function resolvePdfRenderPolicy(
   return buildPdfRenderPolicy({ ...environment, linuxGraphicsTier });
 }
 
-/**
- * Ask the native process to inspect Linux DRM/sysfs. Never initialize WebGL in
- * WebKitGTK merely to detect graphics support: affected WebKit releases can
- * enter an AtomString allocation loop during context creation.
- */
+// Inspect DRM/sysfs without allocating a WebGL context during startup.
 export async function probeLinuxGraphicsTier(): Promise<LinuxGraphicsTier> {
   const capability = await invoke<{ tier?: unknown }>("linux_graphics_capability");
   return normalizeLinuxGraphicsTier(capability?.tier);

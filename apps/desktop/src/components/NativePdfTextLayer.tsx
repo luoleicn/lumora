@@ -4,6 +4,7 @@ import {
   type NativePdfLink,
   type NativePdfPageInfo
 } from "../lib/nativePdfRenderer";
+import { nativeFindBoxes } from "../lib/pdfSearch";
 import { detectTextUrlLinks } from "../lib/pdfTextLinks";
 import { hasXmlParseError, stripNonXmlCharacters } from "../lib/pdfTextXml";
 
@@ -21,7 +22,9 @@ type NativePdfTextLayerProps = {
   pageNumber: number;
   page: NativePdfPageInfo;
   cssHeight: number;
-  onReady?: () => void;
+  visible: boolean;
+  findQuery?: string;
+  activeMatch?: number;
   onTextLinks?: (pageNumber: number, links: NativePdfLink[]) => void;
 };
 
@@ -30,40 +33,35 @@ export const NativePdfTextLayer = memo(function NativePdfTextLayer({
   pageNumber,
   page,
   cssHeight,
-  onReady,
+  visible,
+  findQuery,
+  activeMatch,
   onTextLinks
 }: NativePdfTextLayerProps) {
   const [markup, setMarkup] = useState<string>();
-  const onReadyRef = useRef(onReady);
   const onTextLinksRef = useRef(onTextLinks);
 
   useEffect(() => {
-    onReadyRef.current = onReady;
     onTextLinksRef.current = onTextLinks;
-  }, [onReady, onTextLinks]);
+  }, [onTextLinks]);
 
   useEffect(() => {
-    let cancelled = false;
-    setMarkup(undefined);
-    void loadNativePdfPageText(sessionId, pageNumber).then((value) => {
-      if (!cancelled) {
-        setMarkup(value);
-        requestAnimationFrame(() => onReadyRef.current?.());
-      }
+    const controller = new AbortController();
+    const { signal } = controller;
+    void loadNativePdfPageText(sessionId, pageNumber, { visible, signal }).then((value) => {
+      if (!signal.aborted) setMarkup(value);
     }).catch(() => {
-      if (!cancelled) {
-        setMarkup("");
-      }
+      if (!signal.aborted) setMarkup("");
     });
-    return () => {
-      cancelled = true;
-    };
-  }, [pageNumber, sessionId]);
+    return () => controller.abort();
+  }, [pageNumber, sessionId, visible]);
 
   const words = useMemo(
     () => parseNativePdfWords(markup, page),
     [markup, page]
   );
+
+  const boxes = useMemo(() => nativeFindBoxes(words, findQuery ?? ""), [words, findQuery]);
 
   // Reported from the text layer because the word boxes are the only place a
   // URL printed as plain text (no annotation) can be recovered from.
@@ -85,6 +83,12 @@ export const NativePdfTextLayer = memo(function NativePdfTextLayer({
 
   return (
     <div className="react-pdf__Page__textContent native-pdf-text-layer">
+      {boxes.map(({ matchIndex, left, top, width, height }, i) => (
+        <span key={`find-${i}`} aria-hidden
+          className={matchIndex === activeMatch ? "search-highlight-rect active" : "search-highlight-rect"}
+          style={{ left: `${left}%`, top: `${top}%`, width: `${width}%`, height: `${height}%` }}
+        />
+      ))}
       {words.map((word) => (
         <span
           key={word.key}

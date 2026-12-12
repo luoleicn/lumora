@@ -3,8 +3,7 @@ import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const DEVELOPMENT_LIBRARIES = [
-  ["gtk+-3.0", "libgtk-3-dev"],
-  ["webkit2gtk-4.1", "libwebkit2gtk-4.1-dev"],
+  ["gtk4", "libgtk-4-dev"],
   ["librsvg-2.0", "librsvg2-dev"],
   ["dbus-1", "libdbus-1-dev"],
   ["openssl", "libssl-dev"],
@@ -24,9 +23,9 @@ export function checkLinuxBuildDependencies(run = spawnSync) {
     }
   }
 
-  for (const command of ["patchelf", "file"]) {
+  for (const command of ["patchelf", "file", "strip"]) {
     if (run(command, ["--version"], { stdio: "ignore" }).status !== 0) {
-      missing.push(command);
+      missing.push(command === "strip" ? "binutils" : command);
     }
   }
 
@@ -36,8 +35,8 @@ export function checkLinuxBuildDependencies(run = spawnSync) {
       + "Runtime libraries alone are insufficient; development packages are required, even with cached Cargo artifacts.\n"
       + "On Ubuntu / Debian, install the prerequisites and retry:\n"
       + "  sudo apt-get update\n"
-      + "  sudo apt-get install -y pkg-config libwebkit2gtk-4.1-dev libgtk-3-dev libsecret-1-dev librsvg2-dev libdbus-1-dev build-essential libssl-dev patchelf file curl wget libxdo-dev libayatana-appindicator3-dev poppler-utils\n"
-      + "For other distributions, see https://v2.tauri.app/start/prerequisites/#linux",
+      + "  sudo apt-get install -y pkg-config libgtk-4-dev binutils libsecret-1-dev librsvg2-dev libdbus-1-dev build-essential libssl-dev patchelf file curl wget libnss3 libgbm1 xdg-desktop-portal poppler-utils\n"
+      + "For other distributions, see https://v3.tauri.app/develop/cef/",
     );
   }
 }
