@@ -15,8 +15,8 @@ export type PdfRenderPolicy = {
   maxCanvasPixels: number;
   overscanPages: number;
   debounceZoom: boolean;
-  /** Use WebKit gesture previews and staged React-PDF canvases on macOS. */
-  macPdfJs?: boolean;
+  /** Use WebKit gesture previews and staged page rendering on macOS. */
+  macWebKit?: boolean;
 };
 
 const modernWebKitPolicy: PdfRenderPolicy = {
@@ -82,7 +82,7 @@ export function buildPdfRenderPolicy(environment: PdfRenderEnvironment): PdfRend
   }
   const policy = environment.isLegacyWebKit ? legacyWebKitPolicy : modernWebKitPolicy;
   if (/^Mac/i.test(environment.platform ?? "") || /Macintosh/i.test(environment.userAgent ?? "")) {
-    return { ...policy, macPdfJs: true, debounceZoom: true };
+    return { ...policy, macWebKit: true, debounceZoom: true };
   }
   return policy;
 }

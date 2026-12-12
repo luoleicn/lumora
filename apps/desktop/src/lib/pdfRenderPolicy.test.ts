@@ -17,14 +17,14 @@ describe("PDF render policy", () => {
       maxDevicePixelRatio: 2,
       maxCanvasPixels: 16_000_000,
       overscanPages: 2,
-      macPdfJs: true,
+      macWebKit: true,
       debounceZoom: true
     });
   });
 
   it("does not change PDF.js rendering in WebView2", () => {
     const windows = buildPdfRenderPolicy({ platform: "Win32", isLegacyWebKit: false });
-    expect(windows.macPdfJs).toBeUndefined();
+    expect(windows.macWebKit).toBeUndefined();
     expect(windows.debounceZoom).toBe(false);
   });
 
@@ -75,7 +75,7 @@ describe("PDF render policy", () => {
       isLegacyWebKit: true
     })).toEqual({
       tier: "legacy-webkit",
-      macPdfJs: true,
+      macWebKit: true,
       maxDevicePixelRatio: 2,
       maxCanvasPixels: 8_000_000,
       overscanPages: 0,

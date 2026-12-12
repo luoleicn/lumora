@@ -1,13 +1,15 @@
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type MutableRefObject } from "react";
-import { invoke } from "@tauri-apps/api/core";
+import { invoke, isTauri } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { Document, Page, pdfjs } from "react-pdf";
 import type { PDFDocumentProxy } from "pdfjs-dist";
 import { Languages, MessageSquare, StickyNote, Trash2, X } from "lucide-react";
 import type { Annotation, FileAsset, NoteContent, NoteDraft, Paper } from "@lumora/shared";
 import { clamp01, mergeNearbyRects, normalizeRect } from "@lumora/shared";
+import { PdfDecodedPages } from "../lib/pdfDecodedPages";
 import { MacPdfPage } from "./MacPdfPage";
-import { usePdfJsRenderWindow } from "../hooks/usePdfJsRenderWindow";
+import { usePdfKitLayers } from "../hooks/usePdfKitLayers";
+import { usePdfRenderWindow } from "../hooks/usePdfRenderWindow";
 import { NativePdfLinkLayer } from "./NativePdfLinkLayer";
 import { NativePdfPage } from "./NativePdfPage";
 import { NativePdfTextLayer } from "./NativePdfTextLayer";
@@ -15,6 +17,9 @@ import { createId } from "../lib/id";
 import { resolveNoteDraft } from "../lib/annotationNotes";
 import { RichNoteEditor } from "./RichNoteEditor";
 import {
+  closePdfKitDocument,
+  type MacPdfEngine,
+  normalizeNativePdfPixelWidth,
   openNativePdfDocument,
   openNativePdfPath,
   findInNativePdfText,
@@ -136,6 +141,7 @@ type PdfReaderProps = {
   fileStorageDirectory?: string;
   annotations: Annotation[];
   active?: boolean;
+  initialMacEngine?: MacPdfEngine;
   viewState?: PdfReaderViewState;
   onViewStateChange?: (viewState: PdfReaderViewState) => void;
   onCreateAnnotation: (annotation: Annotation) => void;
@@ -179,6 +185,7 @@ function PdfReaderComponent({
   fileStorageDirectory,
   annotations,
   active = true,
+  initialMacEngine = "pdfkit",
   viewState,
   onViewStateChange,
   onCreateAnnotation,
@@ -201,7 +208,13 @@ function PdfReaderComponent({
   const viewStateCommitTimerRef = useRef<number | undefined>(undefined);
   const onViewStateChangeRef = useRef(onViewStateChange);
   const [pdfRenderPolicy, setPdfRenderPolicy] = useState<PdfRenderPolicy>(() => activePdfRenderPolicy);
-  const nativePdfEnabled = shouldUseNativePdfRenderer(pdfRenderPolicy);
+  const [macEngine, setMacEngine] = useState<MacPdfEngine>(() =>
+    pdfRenderPolicy.macWebKit && isTauri() ? initialMacEngine : "pdfjs"
+  );
+  const [rendererNotice, setRendererNotice] = useState("");
+  const nativePdfEnabled = shouldUseNativePdfRenderer(pdfRenderPolicy, macEngine);
+  const usingPdfKit = nativePdfEnabled && pdfRenderPolicy.macWebKit === true;
+  const usingLayers = usingPdfKit && macEngine === "pdfkit";
   const storedPdfFileName = fileAsset?.localPath;
   const hasStoredPdfPath = Boolean(fileStorageDirectory && storedPdfFileName);
   const hasNativePdfPath = nativePdfEnabled && hasStoredPdfPath;
@@ -212,6 +225,12 @@ function PdfReaderComponent({
   const [pendingScrollIntent, setPendingScrollIntent] = useState<PdfScrollIntent>();
   const useNativePageRenderer = nativePdfEnabled;
   const nativePdfSessionId = nativeRenderer.status === "ready" ? nativeRenderer.document.sessionId : undefined;
+  const recentPages = useMemo(
+    () => active && usingPdfKit && !usingLayers && nativePdfSessionId ? new PdfDecodedPages() : undefined,
+    [active, usingPdfKit, usingLayers, nativePdfSessionId]
+  );
+  // Passive cleanup runs after child layout cleanups have returned the URLs.
+  useEffect(() => () => recentPages?.clear(), [recentPages]);
   const [numPages, setNumPages] = useState(0);
   const [pdfDocument, setPdfDocument] = useState<PDFDocumentProxy>();
   const pdfDocumentRef = useRef<PDFDocumentProxy | undefined>(undefined);
@@ -310,8 +329,9 @@ function PdfReaderComponent({
   }, [active, numPages, pageRange]);
 
   const [screenScale, setScreenScale] = useState(() => window.devicePixelRatio || 1);
-  const { pages: virtualPageIndexes, settle: settleMacPage } = usePdfJsRenderWindow(
-    pdfRenderPolicy.macPdfJs ? pdfDocument : undefined, mountedIndexes, visibleRange, renderedPageWidth, screenScale
+  const { pages: virtualPageIndexes, settle: settleMacPage } = usePdfRenderWindow(
+    pdfRenderPolicy.macWebKit ? nativePdfSessionId ?? pdfDocument : undefined,
+    mountedIndexes, visibleRange, renderedPageWidth, screenScale
   );
   const recordPageRatio = useCallback((index: number, ratio: number) => {
     if (!Number.isFinite(ratio) || ratio <= 0) return;
@@ -389,6 +409,45 @@ function PdfReaderComponent({
     };
   }, [fileStorageDirectory, hasPdfJsRangePath, storedPdfFileName]);
 
+  // A renderer switch belongs to this tab. Preserve the scroll and zoom
+  // without reopening the workspace or changing the source file.
+  const switchMacEngine = useCallback((next: MacPdfEngine, fallback = false) => {
+    if (!pdfRenderPolicy.macWebKit || next === macEngine || !isTauri()) return;
+    if (macEngine !== "pdfjs" && next !== "pdfjs") {
+      setMacEngine(next);
+      setRendererNotice(fallback ? "Native display unavailable. Using PDFKit (PNG)." :
+        next === "pdfkit" ? "Using PDFKit (Native Layers)" : "Using PDFKit (PNG)");
+      return;
+    }
+    if (!scrollCoordinatorRef.current.isRestoring) {
+      initialScrollRestoreRef.current = scrollRef.current?.scrollTop ?? initialScrollRestoreRef.current;
+    }
+    scrollCoordinatorRef.current.resetForDocument();
+    setPendingScrollIntent(undefined);
+    setNumPages(0);
+    setPageRange(initialPageRange);
+    setVisibleRange(initialPageRange);
+    setPdfDocument(undefined);
+    setNativeRenderer({ status: next !== "pdfjs" ? "loading" : "disabled" });
+    setLoadError(undefined);
+    setMacEngine(next);
+    setRendererNotice(fallback ? "PDFKit could not display this PDF. Using PDF.js." :
+      next === "pdfkit" ? "Using PDFKit (Native Layers)" : next === "pdfkit-png" ? "Using PDFKit (PNG)" : "Using PDF.js");
+  }, [macEngine, pdfRenderPolicy.macWebKit]);
+  const switchEngineRef = useRef(switchMacEngine);
+  useLayoutEffect(() => { switchEngineRef.current = switchMacEngine; }, [switchMacEngine]);
+  // Both PDFKit displays share the same open session and text/search data.
+  const fallbackToPdfJs = useCallback(() => switchEngineRef.current("pdfjs", true), []);
+  const syncLayers = usePdfKitLayers(
+    active && usingLayers ? nativePdfSessionId : undefined, scrollRef, settleMacPage,
+    () => switchEngineRef.current("pdfkit-png", true)
+  );
+  useEffect(() => {
+    if (!rendererNotice) return;
+    const timer = window.setTimeout(() => setRendererNotice(""), 3000);
+    return () => window.clearTimeout(timer);
+  }, [rendererNotice]);
+
   useEffect(() => {
     if (!nativePdfEnabled || (!hasNativePdfPath && !fileData)) {
       setNativeRenderer({ status: "disabled" });
@@ -396,12 +455,15 @@ function PdfReaderComponent({
     }
 
     let cancelled = false;
+    let opened: string | undefined;
     setNativeRenderer({ status: "loading" });
     const openDocument = hasNativePdfPath
       ? openNativePdfPath(fileStorageDirectory!, storedPdfFileName!)
       : openNativePdfDocument(fileData!);
     void openDocument.then((document) => {
+      if (usingPdfKit) opened = document.sessionId;
       if (cancelled) {
+        if (opened) closePdfKitDocument(opened);
         return;
       }
       setNativeRenderer({ status: "ready", document });
@@ -414,13 +476,15 @@ function PdfReaderComponent({
       if (!cancelled) {
         const message = error instanceof Error ? error.message : String(error);
         console.warn("Native PDF renderer unavailable.", error);
-        setNativeRenderer({ status: "unavailable", error: message });
+        if (usingPdfKit) fallbackToPdfJs();
+        else setNativeRenderer({ status: "unavailable", error: message });
       }
     });
     return () => {
       cancelled = true;
+      if (opened) closePdfKitDocument(opened);
     };
-  }, [fileData, fileStorageDirectory, hasNativePdfPath, nativePdfEnabled, storedPdfFileName, paper?.id]);
+  }, [fileData, fileStorageDirectory, hasNativePdfPath, nativePdfEnabled, storedPdfFileName, paper?.id, usingPdfKit, fallbackToPdfJs]);
 
   useLayoutEffect(() => {
     const element = scrollRef.current;
@@ -578,7 +642,7 @@ function PdfReaderComponent({
     const list = previewListRef.current;
     const scroll = scrollRef.current;
     const preview = zoomPreview.current;
-    if (!active && pdfRenderPolicy.macPdfJs && pendingZoomRef.current !== undefined) {
+    if (!active && pdfRenderPolicy.macWebKit && pendingZoomRef.current !== undefined) {
       clearZoomPreview();
       commitPendingZoom();
     }
@@ -718,12 +782,13 @@ function PdfReaderComponent({
         // backing resolution only changes when the gesture settles.
         list.style.transform = `scale(${next / zoomRef.current})`;
       }
+      syncLayers();
       scheduleZoom(next, pinching);
     };
 
     const handleGestureStart = (event: Event) => {
       event.preventDefault();
-      pinching = Boolean(pdfRenderPolicy.macPdfJs);
+      pinching = Boolean(pdfRenderPolicy.macWebKit);
       gestureStartZoomRef.current = pendingZoomRef.current ?? zoomRef.current;
     };
     const handleGestureChange = (event: Event) => {
@@ -763,7 +828,7 @@ function PdfReaderComponent({
       window.removeEventListener("blur", handleGestureEnd);
       element.removeEventListener("wheel", handleWheelZoom);
     };
-  }, [active, pdfRenderPolicy.debounceZoom, pdfRenderPolicy.macPdfJs, hasStoredPdfPath, fileData, paper?.id]);
+  }, [active, pdfRenderPolicy.debounceZoom, pdfRenderPolicy.macWebKit, hasStoredPdfPath, fileData, paper?.id, syncLayers]);
 
   useEffect(() => {
     if (!active) {
@@ -776,6 +841,10 @@ function PdfReaderComponent({
     void listen<string>(pdfViewEvent, (event) => {
       if (document.querySelector("[data-note-image-preview]")) return;
       const command = event.payload;
+      if (command === "pdfkit" || command === "pdfkit-png" || command === "pdfjs") {
+        switchMacEngine(command);
+        return;
+      }
       if (command === "fit-width") {
         handleFitWidth();
         return;
@@ -809,7 +878,7 @@ function PdfReaderComponent({
       disposed = true;
       unlisten?.();
     };
-  }, [active, numPages]);
+  }, [active, numPages, switchMacEngine]);
 
   const refreshVisibleSearchHighlights = useCallback((queryOverride?: string) => {
     const query = queryOverride ?? pdfSearchQuery?.trim();
@@ -1096,6 +1165,7 @@ function PdfReaderComponent({
   }
 
   function handleReaderScroll() {
+    syncLayers();
     const scrollTop = scrollRef.current?.scrollTop ?? 0;
     updatePageRange(scrollTop);
     if (scrollCoordinatorRef.current.isRestoring) {
@@ -1153,7 +1223,7 @@ function PdfReaderComponent({
   }
 
   function updatePageRange(scrollTop: number) {
-    if (nativePdfEnabled || pdfRenderPolicy.macPdfJs) updateVisibleRange(scrollTop);
+    if (nativePdfEnabled || pdfRenderPolicy.macWebKit) updateVisibleRange(scrollTop);
     const nextRange = findPdfPageRange(pageMetrics, scrollTop, viewportHeight, pdfRenderPolicy.overscanPages);
     setPageRange((current) => current.start === nextRange.start && current.end === nextRange.end ? current : nextRange);
   }
@@ -1193,7 +1263,7 @@ function PdfReaderComponent({
       ? coordinator.beginRestore(plan)
       : coordinator.beginNavigation(plan);
 
-    if (nativePdfEnabled || pdfRenderPolicy.macPdfJs) updateVisibleRange(plan.top);
+    if (nativePdfEnabled || pdfRenderPolicy.macWebKit) updateVisibleRange(plan.top);
     setPageRange((current) => current.start === plan.range.start && current.end === plan.range.end
       ? current
       : plan.range
@@ -1300,6 +1370,7 @@ function PdfReaderComponent({
     if (list) {
       list.style.transform = "";
       list.style.transformOrigin = "";
+      syncLayers();
     }
   }
 
@@ -1416,11 +1487,13 @@ function PdfReaderComponent({
   return (
     <section
       className="reader"
+      data-pdf-engine={usingPdfKit ? macEngine : nativePdfEnabled ? "poppler" : "pdfjs"}
       data-pdf-render-tier={pdfRenderPolicy.tier}
       data-pdf-renderer={nativePdfEnabled ? `native-${nativeRenderer.status}` : "pdfjs"}
       onClickCapture={handlePdfLinkClick}
     >
       <div className="reader-body">
+        {rendererNotice && <div className="pdf-engine-notice" role="status">{rendererNotice}</div>}
         {pdfLinkError && (
           <div className="pdf-link-error" role="alert">
             {pdfLinkError}
@@ -1464,18 +1537,31 @@ function PdfReaderComponent({
                       height: pageMetrics.heights[index]
                     }}
                   >
-                    <NativePdfPage
-                      visible={index >= visibleRange.start && index <= visibleRange.end}
-                      sessionId={nativeRenderer.document.sessionId}
-                      pageNumber={index + 1}
-                      cssWidth={renderedPageWidth}
-                      devicePixelRatio={resolvePdfDevicePixelRatio(
-                        window.devicePixelRatio || 1,
-                        renderedPageWidth,
-                        pageAspectRatios[index] ?? defaultPdfPageAspectRatio,
-                        pdfRenderPolicy
-                      )}
-                    />
+                    {usingLayers ? (
+                      <div
+                        className="pdfkit-surface"
+                        data-pdf-surface={index + 1}
+                        data-pixels={normalizeNativePdfPixelWidth(renderedPageWidth * resolvePdfDevicePixelRatio(
+                          screenScale, renderedPageWidth, pageAspectRatios[index] ?? defaultPdfPageAspectRatio, pdfRenderPolicy
+                        ))}
+                      />
+                    ) : (
+                      <NativePdfPage
+                        recentPages={recentPages}
+                        onSettled={usingPdfKit ? settleMacPage : undefined}
+                        onFailure={usingPdfKit ? fallbackToPdfJs : undefined}
+                        visible={index >= visibleRange.start && index <= visibleRange.end}
+                        sessionId={nativeRenderer.document.sessionId}
+                        pageNumber={index + 1}
+                        cssWidth={renderedPageWidth}
+                        devicePixelRatio={resolvePdfDevicePixelRatio(
+                          window.devicePixelRatio || 1,
+                          renderedPageWidth,
+                          pageAspectRatios[index] ?? defaultPdfPageAspectRatio,
+                          pdfRenderPolicy
+                        )}
+                      />
+                    )}
                   </div>
                   <NativePdfTextLayer
                     visible={index >= visibleRange.start && index <= visibleRange.end}
@@ -1530,9 +1616,9 @@ function PdfReaderComponent({
               onLoadError={(error) => setLoadError(error.message)}
             >
               <div
-                ref={pdfRenderPolicy.macPdfJs ? previewListRef : undefined}
+                ref={pdfRenderPolicy.macWebKit ? previewListRef : undefined}
                 className="pdf-page-list"
-                style={{ height: pageMetrics.totalHeight, minWidth: pdfRenderPolicy.macPdfJs ? renderedPageWidth : undefined }}
+                style={{ height: pageMetrics.totalHeight, minWidth: pdfRenderPolicy.macWebKit ? renderedPageWidth : undefined }}
               >
                 {virtualPageIndexes.map((index) => (
                   <div
@@ -1547,7 +1633,7 @@ function PdfReaderComponent({
                       minHeight: pageMetrics.heights[index]
                     }}
                   >
-                    {pdfRenderPolicy.macPdfJs ? (
+                    {pdfRenderPolicy.macWebKit ? (
                       <MacPdfPage
                         index={index}
                         width={renderedPageWidth}

@@ -2,7 +2,6 @@
 // set of normalized texts, never the search terms or previous match lists.
 use super::NativePdfSearchTarget;
 use std::collections::VecDeque;
-use std::path::Path;
 use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 
 const MAX_DOCUMENTS: usize = 8;
@@ -72,11 +71,7 @@ fn find_matches(text: &str, query: &str) -> Vec<NativePdfSearchTarget> {
     targets
 }
 
-pub(super) fn search(
-    id: &str,
-    path: &Path,
-    query: &str,
-) -> Result<Vec<NativePdfSearchTarget>, String> {
+pub(super) fn search(id: &str, query: &str) -> Result<Vec<NativePdfSearchTarget>, String> {
     static CACHE: LazyLock<DocumentTexts> = LazyLock::new(DocumentTexts::default);
     let query = query
         .split_whitespace()
@@ -87,19 +82,27 @@ pub(super) fn search(
         return Ok(Vec::new());
     }
     let text = CACHE.load(id, || {
-        let output = std::process::Command::new("pdftotext")
-            .arg("-layout")
-            .arg(path)
-            .arg("-")
-            .output()
-            .map_err(|error| format!("Native PDF search service is unavailable: {error}"))?;
-        if !output.status.success() {
-            return Err(format!(
-                "Native PDF search failed: {}",
-                String::from_utf8_lossy(&output.stderr).trim()
-            ));
+        #[cfg(target_os = "macos")]
+        {
+            super::pdfkit::full_text(id)
         }
-        Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+        #[cfg(not(target_os = "macos"))]
+        {
+            let path = super::session_path(id)?;
+            let output = std::process::Command::new("pdftotext")
+                .arg("-layout")
+                .arg(path)
+                .arg("-")
+                .output()
+                .map_err(|error| format!("Native PDF search service is unavailable: {error}"))?;
+            if !output.status.success() {
+                return Err(format!(
+                    "Native PDF search failed: {}",
+                    String::from_utf8_lossy(&output.stderr).trim()
+                ));
+            }
+            Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+        }
     })?;
     Ok(find_matches(&text, &query))
 }

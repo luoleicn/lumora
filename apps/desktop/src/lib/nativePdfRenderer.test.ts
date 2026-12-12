@@ -8,7 +8,7 @@ import {
 } from "./nativePdfRenderer";
 
 describe("native PDF renderer", () => {
-  it("isolates page rasterization on Linux but keeps WKWebView on its native path", () => {
+  it("keeps Poppler on Linux and enables PDFKit only for macOS with native IPC", () => {
     expect(shouldUseNativePdfRenderer(buildPdfRenderPolicy({
       platform: "Linux x86_64",
       isLegacyWebKit: false,
@@ -18,6 +18,11 @@ describe("native PDF renderer", () => {
       platform: "MacIntel",
       isLegacyWebKit: false
     }))).toBe(false);
+    const mac = buildPdfRenderPolicy({ platform: "MacIntel", isLegacyWebKit: false });
+    expect(shouldUseNativePdfRenderer(mac, "pdfkit")).toBe(true);
+    expect(shouldUseNativePdfRenderer(mac, "pdfjs")).toBe(false);
+    const windows = buildPdfRenderPolicy({ platform: "Win32", isLegacyWebKit: false });
+    expect(shouldUseNativePdfRenderer(windows, "pdfkit")).toBe(false);
   });
 
   it("bounds sidecar image width independently of CSS zoom", () => {

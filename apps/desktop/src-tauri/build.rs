@@ -1,5 +1,21 @@
 fn main() {
     tauri_build::build();
+    #[cfg(target_os = "macos")]
+    {
+        let bridge = "src/native_pdf/pdfkit.m";
+        println!("cargo:rerun-if-changed={bridge}");
+        let layers = "src/native_pdf/layers.m";
+        println!("cargo:rerun-if-changed={layers}");
+        cc::Build::new()
+            .file(layers)
+            .file(bridge)
+            .flag("-fobjc-arc")
+            .flag("-fobjc-exceptions")
+            .compile("lumora_pdfkit");
+        for framework in ["PDFKit", "Foundation", "CoreGraphics", "QuartzCore", "IOSurface", "AppKit"] {
+            println!("cargo:rustc-link-lib=framework={framework}");
+        }
+    }
     #[cfg(target_os = "linux")]
     configure_development_sandbox();
 }

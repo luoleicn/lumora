@@ -1967,6 +1967,19 @@ body.paper-pointer-dragging * {
   flex: 1;
 }
 
+.pdf-engine-notice {
+  position: absolute;
+  z-index: 40;
+  right: 16px;
+  bottom: 16px;
+  pointer-events: none;
+  padding: 7px 12px;
+  border-radius: 6px;
+  background: #233342;
+  color: white;
+  font-size: 12px;
+}
+
 .pdf-link-error {
   position: absolute;
   z-index: 40;
@@ -3710,4 +3723,18 @@ button:disabled {
 .annotation-load-status {
   padding: 24px;
   text-align: center;
+}
+
+/* Only the active native reader exposes the sibling AppKit view. All controls,
+   annotation layers and text remain above it in the existing WebKit view. */
+:root[data-pdf-underlay],
+:root[data-pdf-underlay] :is(.app-frame, .app-shell, .workspace-tabs),
+:root[data-pdf-underlay] .reader[data-pdf-engine="pdfkit"],
+:root[data-pdf-underlay] .reader[data-pdf-engine="pdfkit"] .native-pdf-page-frame {
+  background-color: transparent;
+}
+
+.pdfkit-surface {
+  width: 100%;
+  height: 100%;
 }

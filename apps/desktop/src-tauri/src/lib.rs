@@ -80,6 +80,12 @@ pub fn run() {
             #[cfg(target_os = "linux")]
             linux_profile::legacy_webkit_attachment,
             system::linux_graphics_capability,
+            #[cfg(target_os = "macos")]
+            native_pdf::native_pdf_close,
+            #[cfg(target_os = "macos")]
+            native_pdf::layers::pdfkit_layout,
+            #[cfg(target_os = "macos")]
+            native_pdf::layers::pdfkit_paint,
             native_pdf::native_pdf_open_path,
             native_pdf::native_pdf_stage_chunk,
             native_pdf::native_pdf_open_upload,

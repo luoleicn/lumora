@@ -35,8 +35,16 @@ export type NativePdfLink = {
 const pageImages = new PdfResourceCache<Blob>((image) => image.size, 48 * 1024 * 1024, 48);
 const pageText = new PdfResourceCache<string>((text) => text.length * 2, 8 * 1024 * 1024, 64);
 
-export function shouldUseNativePdfRenderer(policy: PdfRenderPolicy): boolean {
-  return policy.tier.startsWith("linux-");
+export type MacPdfEngine = "pdfkit" | "pdfkit-png" | "pdfjs";
+
+export function shouldUseNativePdfRenderer(policy: PdfRenderPolicy, engine: MacPdfEngine = "pdfjs"): boolean {
+  return policy.tier.startsWith("linux-") || (policy.macWebKit === true && engine !== "pdfjs");
+}
+
+export function closePdfKitDocument(sessionId: string) {
+  void invoke("native_pdf_close", { sessionId }).catch((error) => {
+    console.warn("Failed to release PDFKit session", error);
+  });
 }
 
 export function isLinuxNativePdfPlatform(

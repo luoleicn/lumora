@@ -3203,6 +3203,7 @@ name = "lumora"
 version = "0.1.0"
 dependencies = [
  "block2",
+ "cc",
  "dirs 6.0.0",
  "flate2",
  "glib 0.22.11",
@@ -3216,6 +3217,7 @@ dependencies = [
  "objc2-app-kit",
  "objc2-web-kit",
  "percent-encoding",
+ "png 0.18.1",
  "regex",
  "reqwest",
  "rusqlite",

@@ -25,6 +25,11 @@ const FILES_DOWNLOAD_ARXIV_FILES: &str = "files-download-arxiv-files";
 
 pub(crate) fn handle_menu_event<R: Runtime>(app: &AppHandle<R>, event: tauri::menu::MenuEvent) {
     let id = event.id().as_ref();
+    #[cfg(target_os = "macos")]
+    if matches!(id, "pdfkit" | "pdfkit-png" | "pdfjs") {
+        let _ = app.emit(PDF_VIEW_EVENT, id);
+        return;
+    }
     if id == FILES_REFRESH_LIBRARY {
         let _ = app.emit(WORKSPACE_EVENT, "refresh-library");
     } else if id == PDF_VIEW_FIT_WIDTH {
@@ -153,6 +158,12 @@ pub(crate) fn build_menu<R: Runtime>(app_handle: &AppHandle<R>) -> tauri::Result
             &PredefinedMenuItem::separator(app_handle)?,
             &MenuItem::with_id(app_handle, PDF_VIEW_FIT_WIDTH, "Fit Width", true, Some("CmdOrCtrl+;"))?,
             &zoom_menu(app_handle)?,
+            #[cfg(target_os = "macos")]
+            &Submenu::with_items(app_handle, "PDF Renderer", true, &[
+                &MenuItem::with_id(app_handle, "pdfkit", "PDFKit (Native Layers)", true, None::<&str>)?,
+                &MenuItem::with_id(app_handle, "pdfkit-png", "PDFKit (PNG)", true, None::<&str>)?,
+                &MenuItem::with_id(app_handle, "pdfjs", "PDF.js", true, None::<&str>)?,
+            ])?,
             &MenuItem::with_id(app_handle, PDF_VIEW_GO_TO_PAGE, "Go to Page...", true, Some("CmdOrCtrl+G"))?,
             &PredefinedMenuItem::separator(app_handle)?,
             &PredefinedMenuItem::fullscreen(app_handle, None)?,

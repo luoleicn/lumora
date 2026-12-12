@@ -16,8 +16,10 @@ let sequence = 0;
 beforeEach(() => {
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
   vi.stubGlobal("URL", { createObjectURL: () => `blob:${++sequence}`, revokeObjectURL: revoke });
-  vi.stubGlobal("Image", class {
-    decode() { return new Promise<void>((resolve) => { decode = resolve; }); }
+  vi.stubGlobal("Image", function () {
+    const image = document.createElement("img");
+    image.decode = () => new Promise<void>((resolve) => { decode = resolve; });
+    return image;
   });
   vi.mocked(invoke).mockResolvedValue(new ArrayBuffer(10));
   host = document.createElement("div");
@@ -27,6 +29,7 @@ beforeEach(() => {
 afterEach(() => {
   act(() => root.unmount());
   vi.unstubAllGlobals();
+  vi.restoreAllMocks();
   vi.clearAllMocks();
 });
 
@@ -65,4 +68,36 @@ it("reuses a normalized page width on remount without sharing images across docu
   expect(host.querySelector("img")).toBeNull();
   await act(async () => decode());
   expect(invoke).toHaveBeenCalledTimes(2);
+});
+
+it("reuses a recently visible PDFKit image on return and releases it with the reader", async () => {
+  const { PdfDecodedPages } = await import("../lib/pdfDecodedPages");
+  const recentPages = new PdfDecodedPages();
+  const view = <NativePdfPage sessionId="kit" pageNumber={3} cssWidth={720}
+    devicePixelRatio={2} visible recentPages={recentPages} />;
+  await act(async () => root.render(view));
+  await act(async () => decode());
+  const first = host.querySelector("img");
+  const url = first?.getAttribute("src");
+  await act(async () => root.render(null));
+  expect(revoke).not.toHaveBeenCalled();
+  await act(async () => root.render(view));
+  expect(host.querySelector("img")).toBe(first);
+  expect(host.querySelector("img")?.getAttribute("src")).toBe(url);
+  await act(async () => root.render(null));
+  recentPages.clear();
+  expect(revoke).toHaveBeenCalledExactlyOnceWith(url);
+});
+
+it("evicts the oldest decoded page when the Retina byte budget is exceeded", async () => {
+  const { PdfDecodedPages } = await import("../lib/pdfDecodedPages");
+  const recentPages = new PdfDecodedPages();
+  const decoded = { naturalWidth: 3000, naturalHeight: 4000 } as HTMLImageElement;
+  recentPages.put({ page: "a", width: 3000, url: "a", decoded });
+  recentPages.put({ page: "b", width: 3000, url: "b", decoded });
+  expect(revoke).toHaveBeenCalledExactlyOnceWith("a");
+  expect(recentPages.take("a", 3000)).toBeUndefined();
+  expect(recentPages.take("b", 1500)).toBeUndefined();
+  recentPages.clear();
+  expect(revoke).toHaveBeenCalledWith("b");
 });

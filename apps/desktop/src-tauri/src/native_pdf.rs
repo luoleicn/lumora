@@ -1,10 +1,25 @@
 mod find;
+#[cfg(target_os = "macos")]
+pub(crate) mod layers;
+#[cfg(target_os = "macos")]
+mod pdfkit;
+#[cfg(target_os = "macos")]
+use pdfkit::{open_pdf_bytes, page_text, render_page};
+
+#[cfg(target_os = "macos")]
+#[tauri::command]
+pub(crate) async fn native_pdf_close(session_id: String) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || pdfkit::close(&session_id))
+        .await
+        .map_err(|e| e.to_string())?
+}
 
 #[cfg(target_os = "linux")]
 use lopdf::{
     Dictionary as PdfDictionary, Document as PdfDocument, LoadOptions as PdfLoadOptions,
     Object as PdfObject, ObjectId as PdfObjectId,
 };
+#[cfg(not(target_os = "macos"))]
 use sha2::{Digest, Sha256};
 #[cfg(target_os = "linux")]
 use std::collections::HashMap;
@@ -21,12 +36,12 @@ const MAX_PDF_OBJECT_STREAM_BYTES: usize = 16 * 1024 * 1024;
 #[cfg(target_os = "linux")]
 const MAX_PDF_LINK_PARSE_BYTES: usize = 256 * 1024 * 1024;
 
-#[derive(serde::Serialize)]
+#[derive(serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct NativePdfPageInfo {
     width: f64,
     height: f64,
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     links: Vec<NativePdfLink>,
 }
 
@@ -45,8 +60,8 @@ pub(crate) struct NativePdfSearchTarget {
     key: String,
 }
 
-#[cfg(target_os = "linux")]
-#[derive(Clone, Debug, PartialEq, serde::Serialize)]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct NativePdfLink {
     x: f64,
@@ -56,8 +71,8 @@ pub(crate) struct NativePdfLink {
     target: NativePdfLinkTarget,
 }
 
-#[cfg(target_os = "linux")]
-#[derive(Clone, Debug, PartialEq, serde::Serialize)]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub(crate) enum NativePdfLinkTarget {
     Internal {
@@ -158,6 +173,40 @@ pub(crate) async fn native_pdf_open_upload(
     .map_err(|error| format!("Native PDF finalize task failed: {error}"))?
 }
 
+#[cfg(not(target_os = "macos"))]
+fn render_page(session_id: &str, page_number: u32, pixel_width: u32) -> Result<Vec<u8>, String> {
+    let pdf_path = session_path(session_id)?;
+    let page = page_number.to_string();
+    let width = pixel_width.to_string();
+    let output = std::process::Command::new("pdftocairo")
+        .args([
+            "-png",
+            "-f",
+            &page,
+            "-l",
+            &page,
+            "-singlefile",
+            "-scale-to-x",
+            &width,
+            "-scale-to-y",
+            "-1",
+        ])
+        .arg(&pdf_path)
+        .arg("-")
+        .output()
+        .map_err(|error| format!("Native PDF render service is unavailable: {error}"))?;
+    if !output.status.success() {
+        return Err(format!(
+            "Native PDF page render failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    if !output.stdout.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return Err("Native PDF renderer returned invalid image data.".to_string());
+    }
+    Ok(output.stdout)
+}
+
 #[tauri::command]
 pub(crate) async fn native_pdf_render_page(
     session_id: String,
@@ -165,43 +214,35 @@ pub(crate) async fn native_pdf_render_page(
     pixel_width: u32,
 ) -> Result<tauri::ipc::Response, String> {
     let bytes = tauri::async_runtime::spawn_blocking(move || {
-        let pdf_path = session_path(&session_id)?;
         validate_page_number(page_number)?;
         let pixel_width = pixel_width.clamp(256, 8192);
-        let page = page_number.to_string();
-        let width = pixel_width.to_string();
-        let output = std::process::Command::new("pdftocairo")
-            .args([
-                "-png",
-                "-f",
-                &page,
-                "-l",
-                &page,
-                "-singlefile",
-                "-scale-to-x",
-                &width,
-                "-scale-to-y",
-                "-1",
-            ])
-            .arg(&pdf_path)
-            .arg("-")
-            .output()
-            .map_err(|error| format!("Native PDF render service is unavailable: {error}"))?;
-        if !output.status.success() {
-            return Err(format!(
-                "Native PDF page render failed: {}",
-                String::from_utf8_lossy(&output.stderr).trim()
-            ));
-        }
-        if !output.stdout.starts_with(b"\x89PNG\r\n\x1a\n") {
-            return Err("Native PDF renderer returned invalid image data.".to_string());
-        }
-        Ok(output.stdout)
+        render_page(&session_id, page_number, pixel_width)
     })
     .await
     .map_err(|error| format!("Native PDF render task failed: {error}"))??;
 
     Ok(tauri::ipc::Response::new(bytes))
+}
+
+#[cfg(not(target_os = "macos"))]
+fn page_text(session_id: &str, page_number: u32) -> Result<String, String> {
+    let pdf_path = session_path(session_id)?;
+    let page = page_number.to_string();
+    let output = std::process::Command::new("pdftotext")
+        .args(["-f", &page, "-l", &page, "-bbox-layout"])
+        .arg(&pdf_path)
+        .arg("-")
+        .output()
+        .map_err(|error| format!("Native PDF text service is unavailable: {error}"))?;
+    if !output.status.success() {
+        return Err(format!(
+            "Native PDF text extraction failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    let text = String::from_utf8(output.stdout)
+        .map_err(|error| format!("Native PDF text is not valid UTF-8: {error}"))?;
+    Ok(strip_non_xml_characters(&text))
 }
 
 #[tauri::command]
@@ -210,24 +251,8 @@ pub(crate) async fn native_pdf_page_text(
     page_number: u32,
 ) -> Result<String, String> {
     tauri::async_runtime::spawn_blocking(move || {
-        let pdf_path = session_path(&session_id)?;
         validate_page_number(page_number)?;
-        let page = page_number.to_string();
-        let output = std::process::Command::new("pdftotext")
-            .args(["-f", &page, "-l", &page, "-bbox-layout"])
-            .arg(&pdf_path)
-            .arg("-")
-            .output()
-            .map_err(|error| format!("Native PDF text service is unavailable: {error}"))?;
-        if !output.status.success() {
-            return Err(format!(
-                "Native PDF text extraction failed: {}",
-                String::from_utf8_lossy(&output.stderr).trim()
-            ));
-        }
-        let text = String::from_utf8(output.stdout)
-            .map_err(|error| format!("Native PDF text is not valid UTF-8: {error}"))?;
-        Ok(strip_non_xml_characters(&text))
+        page_text(&session_id, page_number)
     })
     .await
     .map_err(|error| format!("Native PDF text task failed: {error}"))?
@@ -254,14 +279,12 @@ pub(crate) async fn native_pdf_search(
     session_id: String,
     query: String,
 ) -> Result<Vec<NativePdfSearchTarget>, String> {
-    tauri::async_runtime::spawn_blocking(move || {
-        let pdf_path = session_path(&session_id)?;
-        find::search(&session_id, &pdf_path, &query)
-    })
-    .await
-    .map_err(|error| format!("Native PDF search task failed: {error}"))?
+    tauri::async_runtime::spawn_blocking(move || find::search(&session_id, &query))
+        .await
+        .map_err(|error| format!("Native PDF search task failed: {error}"))?
 }
 
+#[cfg(not(target_os = "macos"))]
 fn open_pdf_bytes(bytes: &[u8]) -> Result<NativePdfDocumentInfo, String> {
     let session_id = format!("{:x}", Sha256::digest(bytes));
     let cache_dir = cache_dir();
@@ -306,6 +329,7 @@ fn open_pdf_bytes(bytes: &[u8]) -> Result<NativePdfDocumentInfo, String> {
     Ok(NativePdfDocumentInfo { session_id, pages })
 }
 
+#[cfg(not(target_os = "macos"))]
 fn session_path(session_id: &str) -> Result<PathBuf, String> {
     if session_id.len() != 64 || !session_id.bytes().all(|byte| byte.is_ascii_hexdigit()) {
         return Err("Invalid native PDF session.".to_string());
@@ -317,6 +341,7 @@ fn session_path(session_id: &str) -> Result<PathBuf, String> {
     Ok(path)
 }
 
+#[cfg(any(test, not(target_os = "macos")))]
 fn parse_pages(output: &str) -> Result<Vec<NativePdfPageInfo>, String> {
     let page_count = output
         .lines()
@@ -334,7 +359,7 @@ fn parse_pages(output: &str) -> Result<Vec<NativePdfPageInfo>, String> {
         .map(|_| NativePdfPageInfo {
             width: 612.0,
             height: 792.0,
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
             links: Vec::new(),
         })
         .collect::<Vec<_>>();
@@ -361,7 +386,7 @@ fn parse_pages(output: &str) -> Result<Vec<NativePdfPageInfo>, String> {
                 *page = NativePdfPageInfo {
                     width,
                     height,
-                    #[cfg(target_os = "linux")]
+                    #[cfg(any(target_os = "macos", target_os = "linux"))]
                     links: Vec::new(),
                 };
                 parsed_sizes += 1;

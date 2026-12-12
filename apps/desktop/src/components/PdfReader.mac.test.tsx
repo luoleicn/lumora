@@ -10,7 +10,20 @@ const pdf = vi.hoisted(() => ({
   pages: new Map<number, PageProps>()
 }));
 
-vi.mock("@tauri-apps/api/event", () => ({ listen: async () => () => {} }));
+const native = vi.hoisted(() => ({
+  invoke: vi.fn(),
+  view: undefined as undefined | ((event: { payload: string }) => void)
+}));
+vi.mock("@tauri-apps/api/core", () => ({
+  isTauri: () => Reflect.get(window, "isTauri") === true,
+  invoke: native.invoke
+}));
+vi.mock("@tauri-apps/api/event", () => ({
+  listen: async (name: string, handler: typeof native.view) => {
+    if (name === "lumora-pdf-view-command") native.view = handler;
+    return () => {};
+  }
+}));
 vi.mock("react-pdf", () => ({
   pdfjs: { GlobalWorkerOptions: {} },
   Document: ({ children, onLoadSuccess }: { children: React.ReactNode; onLoadSuccess: typeof pdf.load }) => {
@@ -78,6 +91,7 @@ beforeEach(async () => {
 afterEach(() => {
   act(() => root.unmount());
   pdf.pages.clear();
+  native.invoke.mockReset();
   vi.useRealTimers();
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
@@ -177,4 +191,30 @@ it("uses the viewport centre without gesture coordinates and ends a pinch on foc
   act(() => { window.dispatchEvent(new Event("blur")); });
   expect(list.style.transform).toBe("");
   expect(pdf.pages.get(1)).toMatchObject({ width: 1000, devicePixelRatio: 2 });
+});
+
+it("falls back to the PDF.js reader when PDFKit cannot open a file", async () => {
+  vi.stubGlobal("isTauri", true);
+  vi.spyOn(console, "warn").mockImplementation(() => {});
+  native.invoke.mockImplementation(async (cmd) => {
+    if (cmd === "native_pdf_open_upload") throw new Error("locked");
+  });
+  await act(async () => native.view!({ payload: "pdfkit" }));
+  expect(native.invoke).toHaveBeenCalledWith("native_pdf_open_upload", expect.anything());
+  expect(host.querySelector(".reader")?.getAttribute("data-pdf-engine")).toBe("pdfjs");
+  expect(host.textContent).toContain("Using PDF.js");
+});
+
+it("releases a PDFKit session when its open completes after switching back to PDF.js", async () => {
+  vi.stubGlobal("isTauri", true);
+  let resolve!: (args: unknown) => void;
+  native.invoke.mockImplementation(async (cmd) => {
+    if (cmd === "native_pdf_open_upload") return new Promise((accept) => { resolve = accept; });
+  });
+  await act(async () => native.view!({ payload: "pdfkit" }));
+  expect(host.querySelector(".reader")?.getAttribute("data-pdf-engine")).toBe("pdfkit");
+  await act(async () => native.view!({ payload: "pdfjs" }));
+  await act(async () => resolve({ sessionId: "late", pages: [{ width: 600, height: 800, links: [] }] }));
+  expect(native.invoke).toHaveBeenCalledWith("native_pdf_close", { sessionId: "late" });
+  expect(host.querySelector(".reader")?.getAttribute("data-pdf-engine")).toBe("pdfjs");
 });

@@ -4,11 +4,11 @@ import type { PdfPageRange } from "../lib/pdfVirtualization";
 
 const prefetchDelayMs = 75;
 
-// Mounting a React-PDF Page starts canvas, text and link work together.
+// Mounting a page starts image, text and link work together.
 // Keep started pages inside the bounded window. Unmounting pages outside it
-// cancels their PDF.js tasks and releases their canvases.
-export function usePdfJsRenderWindow(
-  document: PDFDocumentProxy | undefined,
+// cancels queued work and releases its images or canvases.
+export function usePdfRenderWindow(
+  document: PDFDocumentProxy | string | undefined,
   indexes: number[],
   visible: PdfPageRange,
   width: number,
