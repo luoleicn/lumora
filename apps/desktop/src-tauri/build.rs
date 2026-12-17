@@ -1,3 +1,7 @@
+#[cfg(target_os = "linux")]
+#[path = "linux/cef_runtime.rs"]
+mod cef_runtime;
+
 fn main() {
     tauri_build::build();
     #[cfg(target_os = "macos")]
@@ -35,10 +39,10 @@ fn configure_development_sandbox() {
     let Some(cef) = env::var_os("DEP_TAURI_RUNTIME_CEF_CEF_DIR") else {
         return;
     };
-    // cef-dll-sys copies the runtime to the profile directory above build/<crate>/out.
+    let cef = PathBuf::from(cef);
     let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
-    let profile = out.ancestors().nth(3).unwrap();
-    let original = PathBuf::from(cef).join("chrome-sandbox");
+    let profile = cef_runtime::stage(&out, &cef).expect("stage CEF beside the Linux executable");
+    let original = cef.join("chrome-sandbox");
     let local = profile.join("chrome-sandbox");
     fs::copy(&original, profile.join("chrome-sandbox.cef"))
         .expect("stage CEF sandbox for packages");
