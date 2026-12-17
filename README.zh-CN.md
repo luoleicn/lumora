@@ -45,7 +45,7 @@ docs                # 项目主页与同步协议文档
 - **Git**（获取源码）
 - **Rust 稳定版工具链 ≥ 1.95**（用于 `tauri dev` 与原生打包）——通过 [rustup](https://rustup.rs) 安装
 - **macOS**：安装 Xcode Command Line Tools（`xcode-select --install`），提供 C 工具链与 WebKit；`rusqlite` 使用 bundled 模式，**无需**单独安装 SQLite
-- **Ubuntu / Debian**：安装 GTK 4 开发库、Secret Service（密钥存储）以及打包工具。`rusqlite` 使用 bundled 模式，**无需**单独安装 SQLite：
+- **Ubuntu / Debian**：构建 Linux 桌面版需要 **GTK 4.14 或更高版本**。Ubuntu 24.04 提供符合要求的开发包。请安装 GTK 开发库、Secret Service（密钥存储）以及打包工具。`rusqlite` 使用 bundled 模式，**无需**单独安装 SQLite：
 
   ```bash
   sudo apt update
@@ -179,7 +179,7 @@ chmod +x apps/desktop/src-tauri/target/release/bundle/appimage/lumora_*_amd64.Ap
 
 推荐在 Ubuntu 上安装 `.deb`，它会配置 Chromium 沙箱助手。直接运行构建目录中的程序时，请保留旁边的 CEF 文件。开发环境需要系统允许用户命名空间或提供已配置的 Chromium 沙箱助手。若已安装 Chrome，可在执行 `tauri:dev` 或 `tauri:build:linux` 前设置 `export CHROME_DEVEL_SANDBOX=/opt/google/chrome/chrome-sandbox`。该文件应由 root 所有，权限为 4755。此选项仅影响本地构建目录，安装包始终使用 CEF 自带的助手。
 
-AppImage 可能提示为当前文件配置 AppArmor 权限。若移动该文件，可能需要重新配置。Linux 包的兼容性取决于构建机的 glibc 和系统库版本。当前 Release 工作流使用 Ubuntu 22.04。
+AppImage 可能提示为当前文件配置 AppArmor 权限。若移动该文件，可能需要重新配置。Linux 包的兼容性取决于构建机的 glibc 和系统库版本。当前 Release 工作流使用 Ubuntu 24.04。
 
 ### Windows（x64）
 

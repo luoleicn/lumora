@@ -3,7 +3,7 @@ import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const DEVELOPMENT_LIBRARIES = [
-  ["gtk4", "libgtk-4-dev"],
+  ["gtk4", "libgtk-4-dev", "4.14"],
   ["librsvg-2.0", "librsvg2-dev"],
   ["dbus-1", "libdbus-1-dev"],
   ["openssl", "libssl-dev"],
@@ -16,9 +16,15 @@ export function checkLinuxBuildDependencies(run = spawnSync) {
   if (!hasPkgConfig) {
     missing.push("pkg-config");
   } else {
-    for (const [library, packageName] of DEVELOPMENT_LIBRARIES) {
+    for (const [library, packageName, minimum] of DEVELOPMENT_LIBRARIES) {
       if (run("pkg-config", ["--exists", library], { stdio: "ignore" }).status !== 0) {
         missing.push(packageName);
+      } else if (minimum && run("pkg-config", [`--atleast-version=${minimum}`, library], { stdio: "ignore" }).status !== 0) {
+        const version = run("pkg-config", ["--modversion", library], { encoding: "utf8" }).stdout?.trim();
+        throw new Error(
+          `Linux builds require ${library} >= ${minimum} (${packageName}). Found ${version || "an incompatible version"}.\n`
+          + "Use Ubuntu 24.04 or another distribution with compatible development packages.",
+        );
       }
     }
   }

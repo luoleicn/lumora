@@ -45,7 +45,7 @@ docs                # Project website and sync protocol documentation
 - **Git** (to clone the repository)
 - **Stable Rust ≥ 1.95** (for `tauri dev` and native packaging) — install with [rustup](https://rustup.rs)
 - **macOS**: Install Xcode Command Line Tools (`xcode-select --install`) for the C toolchain and WebKit. `rusqlite` uses bundled SQLite, so **no separate SQLite installation is required**.
-- **Ubuntu / Debian**: Install GTK 4 development libraries, Secret Service support for credential storage, and packaging tools. `rusqlite` uses bundled SQLite, so **no separate SQLite installation is required**:
+- **Ubuntu / Debian**: Building the Linux desktop requires **GTK 4.14 or newer**. Ubuntu 24.04 provides compatible development packages. Install the GTK development libraries, Secret Service support for credential storage, and packaging tools. `rusqlite` uses bundled SQLite, so **no separate SQLite installation is required**:
 
   ```bash
   sudo apt update
@@ -179,7 +179,7 @@ chmod +x apps/desktop/src-tauri/target/release/bundle/appimage/lumora_*_amd64.Ap
 
 Prefer the `.deb` on Ubuntu. It installs the Chromium sandbox helper. Keep the adjacent CEF files when running the build output directly. Development builds need user namespaces or a properly installed Chromium sandbox helper. With Google Chrome installed, run `export CHROME_DEVEL_SANDBOX=/opt/google/chrome/chrome-sandbox` before `tauri:dev` or `tauri:build:linux`. The helper must be owned by root with mode 4755. This option only affects the local build directory. Packages always ship the CEF helper.
 
-AppImage may prompt for an AppArmor profile specific to its path. Moving it may require a new profile. Linux package compatibility depends on glibc and other libraries on the build host. The Release workflow uses Ubuntu 22.04.
+AppImage may prompt for an AppArmor profile specific to its path. Moving it may require a new profile. Linux package compatibility depends on glibc and other libraries on the build host. The Release workflow uses Ubuntu 24.04.
 
 ### Windows (x64)
 

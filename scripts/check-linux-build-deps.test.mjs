@@ -6,6 +6,17 @@ test("accepts an environment with Linux development libraries and packaging tool
   assert.doesNotThrow(() => checkLinuxBuildDependencies(() => ({ status: 0 })));
 });
 
+test("rejects GTK 4.6.9 before Cargo and reports the installed and required versions", () => {
+  const run = (command, args) => {
+    if (command === "pkg-config" && args[1] === "gtk4") {
+      if (args[0] === "--atleast-version=4.14") return { status: 1 };
+      if (args[0] === "--modversion") return { status: 0, stdout: "4.6.9\n" };
+    }
+    return { status: 0 };
+  };
+  assert.throws(() => checkLinuxBuildDependencies(run), /gtk4 >= 4\.14 .*libgtk-4-dev.*Found 4\.6\.9/);
+});
+
 test("reports missing development packages before a cached build can reach the linker", () => {
   const run = (command, args) => ({
     status: command === "pkg-config" && args[0] === "--exists"
