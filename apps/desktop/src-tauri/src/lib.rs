@@ -36,6 +36,10 @@ fn complete_app_exit(app: tauri::AppHandle) {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    #[cfg(target_os = "linux")]
+    if native_pdf::linux::run_worker_if_requested() {
+        return;
+    }
     let context = tauri::generate_context!();
     #[cfg(target_os = "linux")]
     let runtime = linux_profile::runtime(&context.config().identifier);
@@ -81,7 +85,7 @@ pub fn run() {
             #[cfg(target_os = "linux")]
             linux_profile::legacy_webkit_attachment,
             system::linux_graphics_capability,
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
             native_pdf::native_pdf_close,
             #[cfg(target_os = "macos")]
             native_pdf::layers::pdfkit_layout,
@@ -90,10 +94,16 @@ pub fn run() {
             #[cfg(target_os = "macos")]
             native_pdf::layers::pdfkit_paint,
             native_pdf::native_pdf_open_path,
+            #[cfg(target_os = "linux")]
+            native_pdf::native_pdf_document_pages,
             native_pdf::native_pdf_stage_chunk,
             native_pdf::native_pdf_open_upload,
             native_pdf::native_pdf_render_page,
+            #[cfg(target_os = "linux")]
+            native_pdf::native_pdf_render_tile,
             native_pdf::native_pdf_page_text,
+            #[cfg(target_os = "linux")]
+            native_pdf::native_pdf_page_links,
             native_pdf::native_pdf_search,
             system::open_external_url,
             system::open_file_with_system,
@@ -147,6 +157,8 @@ pub fn run() {
 
     #[cfg(target_os = "linux")]
     startup.finish(&app);
+    #[cfg(target_os = "linux")]
+    let _pdf_memory_monitor = native_pdf::linux::watch_memory(&app);
 
     app.run(|app, event| {
         if let tauri::RunEvent::ExitRequested { code: None, api, .. } = event {

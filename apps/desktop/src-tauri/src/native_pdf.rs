@@ -1,4 +1,6 @@
 mod find;
+#[cfg(target_os = "linux")]
+pub(crate) mod linux;
 #[cfg(any(test, not(target_os = "macos")))]
 mod words;
 #[cfg(target_os = "macos")]
@@ -6,12 +8,14 @@ pub(crate) mod layers;
 #[cfg(target_os = "macos")]
 mod pdfkit;
 #[cfg(target_os = "macos")]
-use pdfkit::{open_pdf_bytes, page_text, render_page};
+use pdfkit::{close, open_pdf_bytes, page_text, render_page};
+#[cfg(target_os = "linux")]
+use linux::close;
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[tauri::command]
 pub(crate) async fn native_pdf_close(session_id: String) -> Result<(), String> {
-    tauri::async_runtime::spawn_blocking(move || pdfkit::close(&session_id))
+    tauri::async_runtime::spawn_blocking(move || close(&session_id))
         .await
         .map_err(|e| e.to_string())?
 }
@@ -21,7 +25,7 @@ use lopdf::{
     Dictionary as PdfDictionary, Document as PdfDocument, LoadOptions as PdfLoadOptions,
     Object as PdfObject, ObjectId as PdfObjectId,
 };
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 use sha2::{Digest, Sha256};
 #[cfg(target_os = "linux")]
 use std::collections::HashMap;
@@ -44,7 +48,7 @@ pub(crate) struct NativePdfPageInfo {
     width: f64,
     height: f64,
     #[cfg(any(target_os = "linux", target_os = "macos"))]
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     links: Vec<NativePdfLink>,
 }
 
@@ -53,6 +57,10 @@ pub(crate) struct NativePdfPageInfo {
 pub(crate) struct NativePdfDocumentInfo {
     session_id: String,
     pages: Vec<NativePdfPageInfo>,
+    // Only present while the first sheet can be displayed independently.
+    #[cfg(target_os = "linux")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    total_pages: Option<usize>,
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -83,21 +91,27 @@ pub(crate) enum NativePdfLinkTarget {
 }
 
 // Snapshot creation and PDF metadata access must stay off the main thread.
-// PDFKit can open a private disk snapshot directly. Poppler uses a digest-
-// addressed copy shared between its separate command-line tools.
+// Both desktop backends keep the reader version separate from the library hash.
 #[tauri::command]
 pub(crate) async fn native_pdf_open_path(
     dir: String,
     file_name: String,
+    first_page_width: Option<u32>,
 ) -> Result<NativePdfDocumentInfo, String> {
     tauri::async_runtime::spawn_blocking(move || {
         validate_file_name(&file_name)?;
         let path = std::path::Path::new(&dir).join(&file_name);
+        #[cfg(not(target_os = "linux"))]
+        let _ = first_page_width;
         #[cfg(target_os = "macos")]
         {
             pdfkit::open_path(&path)
         }
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(target_os = "linux")]
+        {
+            linux::open_path(&path, first_page_width)
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         {
             let bytes = std::fs::read(&path)
                 .map_err(|error| format!("Failed to open native PDF {}: {error}", path.display()))?;
@@ -161,13 +175,17 @@ pub(crate) async fn native_pdf_open_upload(
     validate_upload_id(&upload_id)?;
     tauri::async_runtime::spawn_blocking(move || {
         let path = cache_dir().join(format!("upload-{upload_id}.tmp"));
-        let bytes = std::fs::read(&path)
-            .map_err(|error| format!("Failed to finalize native PDF upload: {error}"))?;
-        let result = if bytes.starts_with(b"%PDF-") {
-            open_pdf_bytes(&bytes)
-        } else {
-            Err("Native renderer received invalid PDF data.".to_string())
-        };
+        #[cfg(target_os = "linux")]
+        let result = linux::open_upload(&path);
+        #[cfg(not(target_os = "linux"))]
+        let result = std::fs::read(&path)
+            .map_err(|error| format!("Failed to finalize native PDF upload: {error}"))
+            .and_then(|bytes| {
+                if !bytes.starts_with(b"%PDF-") {
+                    return Err("Native renderer received invalid PDF data.".to_string());
+                }
+                open_pdf_bytes(&bytes)
+            });
         let _ = std::fs::remove_file(path);
         result
     })
@@ -177,23 +195,20 @@ pub(crate) async fn native_pdf_open_upload(
 
 #[cfg(not(target_os = "macos"))]
 fn render_page(session_id: &str, page_number: u32, pixel_width: u32) -> Result<Vec<u8>, String> {
-    let pdf_path = session_path(session_id)?;
+    #[cfg(target_os = "linux")]
+    if let Some(png) = linux::render(session_id, page_number, pixel_width)? {
+        return Ok(png);
+    }
     let page = page_number.to_string();
     let width = pixel_width.to_string();
-    let output = std::process::Command::new("pdftocairo")
-        .args([
-            "-png",
-            "-f",
-            &page,
-            "-l",
-            &page,
-            "-singlefile",
-            "-scale-to-x",
-            &width,
-            "-scale-to-y",
-            "-1",
-        ])
-        .arg(&pdf_path)
+    let output = poppler_command(
+        "pdftocairo",
+        session_id,
+        &[
+            "-png", "-f", &page, "-l", &page, "-singlefile",
+            "-scale-to-x", &width, "-scale-to-y", "-1",
+        ],
+    )?
         .arg("-")
         .output()
         .map_err(|error| format!("Native PDF render service is unavailable: {error}"))?;
@@ -226,13 +241,40 @@ pub(crate) async fn native_pdf_render_page(
     Ok(tauri::ipc::Response::new(bytes))
 }
 
+#[cfg(target_os = "linux")]
+#[tauri::command]
+pub(crate) async fn native_pdf_document_pages(
+    session_id: String,
+) -> Result<NativePdfDocumentInfo, String> {
+    tauri::async_runtime::spawn_blocking(move || linux::document_pages(&session_id))
+        .await
+        .map_err(|error| format!("PDF page metadata task failed: {error}"))?
+}
+
+#[cfg(target_os = "linux")]
+#[tauri::command]
+pub(crate) async fn native_pdf_render_tile(
+    session_id: String,
+    page_number: u32,
+    pixel_width: u32,
+    tile: linux::Tile,
+) -> Result<tauri::ipc::Response, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        validate_page_number(page_number)?;
+        linux::render_tile(&session_id, page_number, pixel_width, tile).map(tauri::ipc::Response::new)
+    })
+    .await
+    .map_err(|error| format!("Native PDF tile task failed: {error}"))?
+}
+
 #[cfg(not(target_os = "macos"))]
 fn page_text(session_id: &str, page_number: u32) -> Result<Vec<u8>, String> {
-    let pdf_path = session_path(session_id)?;
     let page = page_number.to_string();
-    let output = std::process::Command::new("pdftotext")
-        .args(["-f", &page, "-l", &page, "-bbox-layout"])
-        .arg(&pdf_path)
+    let output = poppler_command(
+        "pdftotext",
+        session_id,
+        &["-f", &page, "-l", &page, "-bbox-layout"],
+    )?
         .arg("-")
         .output()
         .map_err(|error| format!("Native PDF text service is unavailable: {error}"))?;
@@ -290,6 +332,31 @@ pub(crate) async fn native_pdf_search(
 }
 
 #[cfg(not(target_os = "macos"))]
+fn poppler_command(program: &str, id: &str, args: &[&str]) -> Result<std::process::Command, String> {
+    let mut command = std::process::Command::new(program);
+    command.args(args);
+    #[cfg(target_os = "linux")]
+    linux::attach_file(&mut command, id)?;
+    #[cfg(not(target_os = "linux"))]
+    command.arg(session_path(id)?);
+    Ok(command)
+}
+
+#[cfg(target_os = "linux")]
+#[tauri::command]
+pub(crate) async fn native_pdf_page_links(
+    session_id: String,
+    page_number: u32,
+) -> Result<Vec<NativePdfLink>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        validate_page_number(page_number)?;
+        linux::page_links(&session_id, page_number)
+    })
+    .await
+    .map_err(|error| format!("Native PDF link task failed: {error}"))?
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 fn open_pdf_bytes(bytes: &[u8]) -> Result<NativePdfDocumentInfo, String> {
     let session_id = format!("{:x}", Sha256::digest(bytes));
     let cache_dir = cache_dir();
@@ -316,25 +383,10 @@ fn open_pdf_bytes(bytes: &[u8]) -> Result<NativePdfDocumentInfo, String> {
         ));
     }
     let pages = parse_pages(&String::from_utf8_lossy(&output.stdout))?;
-    #[cfg(target_os = "linux")]
-    let pages = {
-        let mut pages = pages;
-        match extract_document_links(bytes, &pages) {
-            Ok(page_links) => {
-                for (page, links) in pages.iter_mut().zip(page_links) {
-                    page.links = links;
-                }
-            }
-            Err(error) => {
-                eprintln!("Native PDF link extraction unavailable for {session_id}: {error}");
-            }
-        }
-        pages
-    };
     Ok(NativePdfDocumentInfo { session_id, pages })
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 fn session_path(session_id: &str) -> Result<PathBuf, String> {
     if session_id.len() != 64 || !session_id.bytes().all(|byte| byte.is_ascii_hexdigit()) {
         return Err("Invalid native PDF session.".to_string());
@@ -347,7 +399,7 @@ fn session_path(session_id: &str) -> Result<PathBuf, String> {
 }
 
 #[cfg(any(test, not(target_os = "macos")))]
-fn parse_pages(output: &str) -> Result<Vec<NativePdfPageInfo>, String> {
+fn parse_page_count(output: &str) -> Result<usize, String> {
     let page_count = output
         .lines()
         .find_map(|line| line.strip_prefix("Pages:")?.trim().parse::<usize>().ok())
@@ -356,21 +408,24 @@ fn parse_pages(output: &str) -> Result<Vec<NativePdfPageInfo>, String> {
         return Err("Native PDF page count is outside the supported range.".to_string());
     }
 
-    let size_pattern = regex::Regex::new(
-        r"^Page\s+(\d+)\s+size:\s+([0-9.]+)\s+x\s+([0-9.]+)\s+pts",
-    )
-    .map_err(|error| error.to_string())?;
-    let mut pages = (0..page_count)
-        .map(|_| NativePdfPageInfo {
-            width: 612.0,
-            height: 792.0,
-            #[cfg(any(target_os = "macos", target_os = "linux"))]
-            links: Vec::new(),
-        })
-        .collect::<Vec<_>>();
-    let mut parsed_sizes = 0;
+    Ok(page_count)
+}
+
+#[cfg(any(test, not(any(target_os = "linux", target_os = "macos"))))]
+fn parse_pages(output: &str) -> Result<Vec<NativePdfPageInfo>, String> {
+    parse_page_sizes(output, parse_page_count(output)?)
+}
+
+#[cfg(any(test, not(target_os = "macos")))]
+fn parse_page_sizes(output: &str, page_count: usize) -> Result<Vec<NativePdfPageInfo>, String> {
+    static SIZE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"^Page\s+(\d+)\s+size:\s+([0-9.]+)\s+x\s+([0-9.]+)\s+pts")
+            .expect("valid pdfinfo page size pattern")
+    });
+    let mut pages = Vec::with_capacity(page_count);
+    pages.resize_with(page_count, || None);
     for line in output.lines() {
-        let Some(captures) = size_pattern.captures(line) else {
+        let Some(captures) = SIZE.captures(line) else {
             continue;
         };
         let Some(index) = captures
@@ -388,20 +443,19 @@ fn parse_pages(output: &str) -> Result<Vec<NativePdfPageInfo>, String> {
             .and_then(|value| value.as_str().parse::<f64>().ok());
         if let (Some(page), Some(width), Some(height)) = (pages.get_mut(index), width, height) {
             if width.is_finite() && width > 0.0 && height.is_finite() && height > 0.0 {
-                *page = NativePdfPageInfo {
+                *page = Some(NativePdfPageInfo {
                     width,
                     height,
                     #[cfg(any(target_os = "macos", target_os = "linux"))]
                     links: Vec::new(),
-                };
-                parsed_sizes += 1;
+                });
             }
         }
     }
-    if parsed_sizes == 0 {
-        return Err("Native PDF metadata did not include page dimensions.".to_string());
-    }
-    Ok(pages)
+    pages
+        .into_iter()
+        .collect::<Option<Vec<_>>>()
+        .ok_or_else(|| "Native PDF metadata did not include all page dimensions.".to_string())
 }
 
 #[cfg(target_os = "linux")]
@@ -451,14 +505,16 @@ pub(super) fn extract_document_links(
     Ok(extract_links_from_pdf(&document, page_infos))
 }
 
-fn strip_irrelevant_pdf_streams(
+pub(super) fn strip_irrelevant_pdf_streams(
     object_id: PdfObjectId,
     object: &mut PdfObject,
 ) -> Option<(PdfObjectId, PdfObject)> {
     if let PdfObject::Stream(stream) = object {
         let stream_type = stream.dict.get_type().unwrap_or_default();
         if !matches!(stream_type, b"ObjStm" | b"XRef") {
-            stream.content.clear();
+            // Discard the object itself. Emptying its Vec keeps capacity and
+            // also makes lopdf try to reload the stream from its PDF offset.
+            return None;
         }
     }
     Some((object_id, object.clone()))
@@ -1045,8 +1101,25 @@ mod tests {
     #[cfg(target_os = "linux")]
     use lopdf::{dictionary, Document, Object};
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn link_filter_drops_image_objects_and_keeps_compressed_navigation_data() {
+        let mut image = Object::Stream(lopdf::Stream::new(
+            dictionary! { "Type" => "XObject", "Subtype" => "Image" }, vec![255; 1024*1024],
+        ));
+        assert!(super::link_extraction::strip_irrelevant_pdf_streams((1, 0), &mut image).is_none());
+        let mut stream = Object::Stream(lopdf::Stream::new(
+            dictionary! { "Type" => "ObjStm" }, vec![1, 2, 3],
+        ));
+        let (_, kept) = super::link_extraction::strip_irrelevant_pdf_streams((2, 0), &mut stream).unwrap();
+        assert_eq!(kept.as_stream().unwrap().content, [1, 2, 3]);
+    }
+
     #[test]
     fn parses_page_dimensions() {
+        let partial = "Pages: 2\nPage 1 size: 612 x 792 pts\n";
+        assert!(parse_pages(partial).is_err());
+        assert_eq!(super::parse_page_sizes(partial, 1).unwrap().len(), 1);
         let pages = parse_pages(
             "Pages:           2\nPage    1 size:  612 x 792 pts (letter)\nPage    2 size:  841.89 x 595.276 pts\n",
         )

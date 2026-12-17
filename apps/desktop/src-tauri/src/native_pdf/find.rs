@@ -5,7 +5,7 @@ use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 
 static CACHE: LazyLock<DocumentTexts> = LazyLock::new(DocumentTexts::default);
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 pub(super) extern "C" fn trim_search() {
     if let Ok(mut entries) = CACHE.0.lock() {
         entries.clear();
@@ -108,10 +108,7 @@ pub(super) fn search(id: &str, query: &str, start: u32) -> Result<Vec<u32>, Stri
         }
         #[cfg(not(target_os = "macos"))]
         {
-            let path = super::session_path(id)?;
-            let output = std::process::Command::new("pdftotext")
-                .arg("-layout")
-                .arg(path)
+            let output = super::poppler_command("pdftotext", id, &["-layout"])?
                 .arg("-")
                 .output()
                 .map_err(|error| format!("Native PDF search service is unavailable: {error}"))?;

@@ -10,9 +10,11 @@ export type DecodedPage = {
 // and immediately going back. One owner at a time is responsible for the URL.
 export class PdfDecodedPages {
   private entries: DecodedPage[] = [];
+  private idleTimer?: number;
   private readonly maxBytes = 64 * 1024 * 1024;
-
   private constrained = false;
+
+  constructor(private readonly idleMs?: number) {}
 
   setPressure(constrained: boolean) {
     this.constrained = constrained;
@@ -25,7 +27,7 @@ export class PdfDecodedPages {
   }
 
   put(image: DecodedPage) {
-    if (this.constrained) {
+    if (this.constrained || image.decoded.naturalWidth * image.decoded.naturalHeight * 4 > this.maxBytes) {
       URL.revokeObjectURL(image.url);
       return;
     }
@@ -37,9 +39,17 @@ export class PdfDecodedPages {
     while (this.entries.length > 3 || bytes() > this.maxBytes) {
       URL.revokeObjectURL(this.entries.shift()!.url);
     }
+    // Only unmounted pages are held here. Keep compressed blobs available
+    // for longer return trips without pinning large decoded images.
+    if (this.idleMs && this.entries.length) {
+      window.clearTimeout(this.idleTimer);
+      this.idleTimer = window.setTimeout(() => this.clear(), this.idleMs);
+    }
   }
 
   clear() {
+    if (this.idleTimer !== undefined) window.clearTimeout(this.idleTimer);
+    this.idleTimer = undefined;
     for (const entry of this.entries) URL.revokeObjectURL(entry.url);
     this.entries = [];
   }

@@ -6,6 +6,10 @@ authors = ["lumora"]
 edition = "2021"
 rust-version = "1.95"
 
+[workspace]
+members = ["pdf-renderer"]
+resolver = "2"
+
 [lib]
 name = "lumora_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]
@@ -43,8 +47,11 @@ tauri-plugin-window-state = "=3.0.0-alpha.2"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 dirs = "6"
+gio = { version = "0.22", features = ["v2_64"] }
 glib = "0.22"
 libc = "0.2"
+rustix = { version = "1", features = ["fs"] }
+tempfile = "3"
 tauri-runtime-cef = "=3.0.0-alpha.7"
 # CEF uses GTK 4. The default dialog backend would also load GTK 3.
 tauri-plugin-dialog = { version = "=3.0.0-alpha.4", default-features = false, features = ["xdg-portal"] }
@@ -54,8 +61,13 @@ lopdf = { version = "0.44", default-features = false }
 tauri-runtime-wry = "=3.0.0-alpha.6"
 tauri-plugin-dialog = "=3.0.0-alpha.4"
 
-[target.'cfg(target_os = "macos")'.dependencies]
+[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
+lumora-pdf-renderer = { path = "pdf-renderer" }
+
+[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dev-dependencies]
 png = "0.18"
+
+[target.'cfg(target_os = "macos")'.dependencies]
 objc2-web-kit = { version = "0.3", default-features = false, features = ["WKWebView", "objc2-core-foundation"] }
 objc2-app-kit = { version = "0.3", default-features = false, features = ["NSEvent", "block2"] }
 block2 = "0.6"

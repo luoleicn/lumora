@@ -56,6 +56,7 @@
           "libgbm1",
           "xdg-desktop-portal",
           "libsecret-1-0",
+          "libpoppler-glib8",
           "poppler-utils"
         ],
         "desktopTemplate": "linux/lumora.desktop"
@@ -68,6 +69,7 @@
           "mesa-libgbm",
           "xdg-desktop-portal",
           "libsecret",
+          "poppler-glib",
           "poppler-utils"
         ]
       }

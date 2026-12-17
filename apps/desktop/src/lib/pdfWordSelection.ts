@@ -6,6 +6,11 @@ import type { NativePdfWord } from "./nativePdfWords";
 export function wordEdge(words: NativePdfWord[], start: number, x: number, y: number) {
   const origin = words[start];
   if (!origin || y < origin.top || y > origin.top + origin.height) return;
+  return nearestWordEdge(words, x, y);
+}
+
+/** Snap horizontal whitespace only. Never move a caret inside a word or between lines. */
+export function nearestWordEdge(words: NativePdfWord[], x: number, y: number) {
   let closest = Infinity;
   let edge: { index: number; after: boolean } | undefined;
   for (const [index, word] of words.entries()) {

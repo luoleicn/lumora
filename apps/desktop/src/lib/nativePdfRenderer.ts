@@ -1,6 +1,7 @@
 import { PdfResourceCache, type PdfRequest } from "./pdfResourceCache";
 import { invoke } from "@tauri-apps/api/core";
 import type { PdfRenderPolicy } from "./pdfRenderPolicy";
+import type { PdfTile } from "./pdfTiles";
 import { decodeNativeWords, type NativePdfWord } from "./nativePdfWords";
 import { pageSearchResults, type PdfSearchResults } from "./pdfSearch";
 
@@ -13,6 +14,8 @@ export type NativePdfPageInfo = {
 export type NativePdfDocumentInfo = {
   sessionId: string;
   pages: NativePdfPageInfo[];
+  /** Set only on a partial response containing the first sheet. */
+  totalPages?: number;
 };
 
 export type NativePdfInternalLinkTarget = {
@@ -36,9 +39,13 @@ export type NativePdfLink = {
 const pageImages = new PdfResourceCache<Blob>((image) => image.size, 48 * 1024 * 1024, 48);
 type TextPage = { words: NativePdfWord[]; links: NativePdfLink[]; cost: number };
 const pageText = new PdfResourceCache<TextPage>((page) => page.cost, 8 * 1024 * 1024, 64);
+const pageLinks = new PdfResourceCache<NativePdfLink[]>((links) =>
+  links.reduce((cost, link) => cost + 128 + (link.target.kind === "external" ? link.target.url.length * 2 : 0), 0),
+  4 * 1024 * 1024, 64);
 
 export function clearNativePageCaches() {
   pageText.clear();
+  pageLinks.clear();
   pageImages.clear();
 }
 
@@ -48,9 +55,9 @@ export function shouldUseNativePdfRenderer(policy: PdfRenderPolicy, engine: MacP
   return policy.tier.startsWith("linux-") || (policy.macWebKit === true && engine !== "pdfjs");
 }
 
-export function closePdfKitDocument(sessionId: string) {
+export function closeNativePdfDocument(sessionId: string) {
   void invoke("native_pdf_close", { sessionId }).catch((error) => {
-    console.warn("Failed to release PDFKit session", error);
+    console.warn("Failed to release native PDF session", error);
   });
 }
 
@@ -83,12 +90,27 @@ export async function openNativePdfDocument(bytes: Uint8Array): Promise<NativePd
 
 export async function openNativePdfPath(
   directory: string,
-  fileName: string
+  fileName: string,
+  firstPageWidth?: number
 ): Promise<NativePdfDocumentInfo> {
   return decodeNativePdfDocumentInfo(await invoke<unknown>("native_pdf_open_path", {
     dir: directory,
-    fileName
+    fileName,
+    ...(firstPageWidth ? { firstPageWidth } : {})
   }));
+}
+
+export async function completeNativePdfDocument(first: NativePdfDocumentInfo) {
+  if (first.totalPages === undefined) return first;
+  const full = decodeNativePdfDocumentInfo(
+    await invoke<unknown>("native_pdf_document_pages", { sessionId: first.sessionId })
+  );
+  if (full.sessionId !== first.sessionId || full.totalPages !== undefined ||
+      full.pages.length !== first.totalPages || full.pages[0].width !== first.pages[0].width ||
+      full.pages[0].height !== first.pages[0].height) {
+    throw new Error("The remaining PDF pages do not match the opened document.");
+  }
+  return full;
 }
 
 /**
@@ -121,18 +143,41 @@ export function decodeNativePdfDocumentInfo(value: unknown): NativePdfDocumentIn
     };
   });
 
+  if (value.totalPages !== undefined) {
+    const totalPages = value.totalPages;
+    if (pages.length !== 1 || typeof totalPages !== "number" || !Number.isInteger(totalPages)
+      || totalPages <= 1 || totalPages > 100_000) {
+      throw new Error("Invalid partial PDF metadata.");
+    }
+    return { sessionId: value.sessionId, pages, totalPages };
+  }
   return { sessionId: value.sessionId, pages };
+}
+
+function nativePageKey(sessionId: string, pageNumber: number, width: number) {
+  return `${sessionId}:${pageNumber}:${width}`;
+}
+
+export function hasNativePdfPage(sessionId: string, pageNumber: number, pixelWidth: number) {
+  return pageImages.has(nativePageKey(sessionId, pageNumber, normalizeNativePdfPixelWidth(pixelWidth)));
 }
 
 export function renderNativePdfPage(
   sessionId: string,
   pageNumber: number,
   pixelWidth: number,
-  request?: PdfRequest
+  request?: PdfRequest,
+  tile?: PdfTile
 ): Promise<Blob> {
   const width = normalizeNativePdfPixelWidth(pixelWidth);
-  return pageImages.get(`${sessionId}:${pageNumber}:${width}`, async () => {
-    const buffer = await invoke<ArrayBuffer>("native_pdf_render_page", { sessionId, pageNumber, pixelWidth: width });
+  const page = nativePageKey(sessionId, pageNumber, width);
+  const key = tile ? `${page}:${tile.x}:${tile.y}:${tile.width}:${tile.height}` : page;
+  // Tiles share the same cache, visibility priority and concurrency cap.
+  return pageImages.get(key, async () => {
+    const args = { sessionId, pageNumber, pixelWidth: width };
+    const buffer = tile
+      ? await invoke<ArrayBuffer>("native_pdf_render_tile", { ...args, tile })
+      : await invoke<ArrayBuffer>("native_pdf_render_page", args);
     return new Blob([buffer], { type: "image/png" });
   }, request);
 }
@@ -146,6 +191,17 @@ export function loadNativePdfPageText(
     const valid = links.map((link) => decodeNativePdfLink(link, pageCount))
       .filter((link): link is NativePdfLink => link !== undefined);
     return { words, links: valid, cost: data.byteLength * 2 + words.length * 80 };
+  }, request);
+}
+
+export function loadNativePdfPageLinks(
+  sessionId: string, pageNumber: number, pageCount: number, request: PdfRequest
+) {
+  return pageLinks.get(`${sessionId}:${pageNumber}`, async () => {
+    const links = await invoke<unknown>("native_pdf_page_links", { sessionId, pageNumber });
+    if (!Array.isArray(links)) throw new Error("Malformed native PDF links.");
+    return links.map((link) => decodeNativePdfLink(link, pageCount))
+      .filter((link): link is NativePdfLink => link !== undefined);
   }, request);
 }
 

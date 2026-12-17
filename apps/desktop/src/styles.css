@@ -1684,6 +1684,28 @@ body.paper-pointer-dragging * {
   background: #ffffff;
 }
 
+/* Keep the detail layer above its preview but below the page's highlights. */
+.reader[data-pdf-engine="poppler"] .native-pdf-page-frame {
+  z-index: 0;
+}
+
+.native-pdf-tiles {
+  position: absolute;
+  inset: 0;
+  z-index: 1;
+  pointer-events: none;
+  user-select: none;
+}
+
+/* Center the bitmap in layout, avoiding a fractional translation of the
+   finished page when the available width is odd. */
+.reader[data-pdf-engine="poppler"] .page-shell.virtualized {
+  inset-inline: 0;
+  margin-inline: auto;
+  transform: none;
+  z-index: 0;
+}
+
 .native-pdf-text-layer {
   position: absolute;
   z-index: 2;
@@ -1700,6 +1722,19 @@ body.paper-pointer-dragging * {
   white-space: pre;
   cursor: text;
   transform-origin: 0 0;
+}
+
+/* Chromium otherwise paints its selection foreground in the fallback
+   font on top of the glyphs already drawn by Poppler. */
+.native-pdf-text-layer[data-engine="poppler"] [data-pdf-word] {
+  -webkit-text-fill-color: transparent;
+  text-rendering: geometricPrecision;
+}
+
+.native-pdf-text-layer[data-engine="poppler"] [data-pdf-word]::selection {
+  color: transparent;
+  background-color: rgba(54, 137, 245, 0.32);
+  text-shadow: none;
 }
 
 .native-pdf-link-layer {

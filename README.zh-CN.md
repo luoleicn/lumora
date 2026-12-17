@@ -52,12 +52,14 @@ docs                # 项目主页与同步协议文档
   sudo apt install -y \
     libgtk-4-dev binutils libsecret-1-dev librsvg2-dev \
     build-essential pkg-config libdbus-1-dev libssl-dev patchelf file curl wget \
-    libnss3 libgbm1 xdg-desktop-portal poppler-utils
+    libnss3 libgbm1 xdg-desktop-portal poppler-utils libpoppler-glib8
   ```
 
   > `libsecret`（配合 GNOME Keyring / KWallet 等 Secret Service 后端）用于安全保存云同步密钥；桌面会话未运行 Secret Service 时，密钥读写会失败。
 
-  `poppler-utils` 提供原生 PDF 阅读使用的 `pdfinfo`、`pdftotext` 等命令；本地开发和直接运行二进制时也需要安装。
+  Linux 使用 `libpoppler-glib8` 在最多两个渲染进程中复用已打开的 PDF。使用 AppImage 或直接运行二进制时，请在系统中安装该库。仍需安装 `poppler-utils`，它提供 `pdfinfo` 和 `pdftotext`。缺少该库或页面裁切框与原始边界不一致时，Lumora 会回退到 `pdftocairo`。
+
+  Linux 安装包包含轻量渲染程序 `lumora-pdf-worker`。直接运行未打包版本时，请将它保留在 `lumora` 旁边，避免 PDF 渲染进程加载 Chromium 库。缺少该程序时，Lumora 会通过桌面主程序启动相同的渲染器。
 - **Windows**：建议使用 Windows 10/11 x64，安装 [Microsoft C++ Build Tools](https://visualstudio.microsoft.com/visual-cpp-build-tools/)，勾选 **Desktop development with C++（使用 C++ 的桌面开发）**，包含 MSVC 编译器和 Windows SDK；同时安装 [Microsoft Edge WebView2 Runtime](https://developer.microsoft.com/microsoft-edge/webview2/)。Rust 使用 MSVC 工具链：
 
   ```powershell

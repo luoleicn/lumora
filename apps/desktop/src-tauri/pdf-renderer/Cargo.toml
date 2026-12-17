@@ -1,0 +1,24 @@
+[package]
+name = "lumora-pdf-renderer"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.95"
+publish = false
+
+[[bin]]
+name = "lumora-pdf-worker"
+path = "src/main.rs"
+required-features = ["worker"]
+
+[features]
+worker = []
+
+[dependencies]
+png = "0.18"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+cairo-rs = "0.22"
+glib = "0.22"
+libc = "0.2"
+libloading = "0.9"
+serde = { version = "1", features = ["derive"] }

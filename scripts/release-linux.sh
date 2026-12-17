@@ -13,7 +13,7 @@
 #   - System libs for Tauri/Chromium CEF + packaging (see README "Ubuntu / Debian"):
 #       libgtk-4-dev binutils libsecret-1-dev librsvg2-dev
 #       build-essential pkg-config libdbus-1-dev libssl-dev patchelf file curl wget
-#       libnss3 libgbm1 xdg-desktop-portal poppler-utils
+#       libnss3 libgbm1 xdg-desktop-portal poppler-utils libpoppler-glib8
 #   - GITHUB_TOKEN env var (GitHub personal access token with repo scope)
 #
 # What it does:

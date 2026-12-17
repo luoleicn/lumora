@@ -10,6 +10,7 @@ const desktop = fileURLToPath(new URL("../apps/desktop/", import.meta.url));
 // to the executable by cef-dll-sys and leave the shared CEF cache untouched.
 export function cefBundleConfig(out, strippedLibrary) {
   const files = [
+    "lumora-pdf-worker",
     "chrome_100_percent.pak", "chrome_200_percent.pak",
     "icudtl.dat", "resources.pak", "v8_context_snapshot.bin", "locales",
     "libvk_swiftshader.so", "vk_swiftshader_icd.json", "libvulkan.so.1", "CREDITS.html",
@@ -45,11 +46,21 @@ function run(program, args) {
 }
 
 function build(args) {
-  run("tauri", ["build", "--no-bundle", ...args]);
   const targetIndex = args.findIndex((arg) => arg === "--target" || arg === "-t");
-  const target = targetIndex < 0 ? "" : args[targetIndex + 1];
+  const target = targetIndex < 0
+    ? args.find((arg) => arg.startsWith("--target="))?.slice("--target=".length) || ""
+    : args[targetIndex + 1];
   const profile = args.includes("--debug") || args.includes("-d") ? "debug" : "release";
-  const out = resolve(desktop, "src-tauri", process.env.CARGO_TARGET_DIR || "target", target, profile);
+  const targetDir = resolve(desktop, "src-tauri", process.env.CARGO_TARGET_DIR || "target");
+  run("cargo", [
+    "build", "--manifest-path", "src-tauri/Cargo.toml", "--locked",
+    "--target-dir", targetDir,
+    "--package", "lumora-pdf-renderer", "--bin", "lumora-pdf-worker", "--features", "worker",
+    ...(profile === "release" ? ["--release"] : []),
+    ...(target ? ["--target", target] : []),
+  ]);
+  run("tauri", ["build", "--no-bundle", ...args]);
+  const out = resolve(targetDir, target, profile);
   const stage = join(out, "bundle", "cef");
   mkdirSync(stage, { recursive: true });
   const stripped = join(stage, "libcef.so");

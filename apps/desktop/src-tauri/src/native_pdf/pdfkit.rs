@@ -1,5 +1,6 @@
 //! Narrow synchronous bridge. All PDFKit work runs inside spawn_blocking.
 use super::{NativePdfDocumentInfo, NativePdfPageInfo};
+use lumora_pdf_renderer::encode_png;
 use std::ffi::{c_char, c_void, CStr, CString};
 
 extern "C" {
@@ -30,19 +31,6 @@ unsafe extern "C" fn receive(context: *mut c_void, bytes: *const u8, length: usi
     } else {
         encode_png(data, output.pixel_width).map_err(|e| e.to_string())
     };
-}
-
-fn encode_png(pixels: &[u8], width: u32) -> Result<Vec<u8>, png::EncodingError> {
-    let height = pixels.len() as u32 / (width * 4);
-    let mut bytes = Vec::new();
-    let mut encoder = png::Encoder::new(&mut bytes, width, height);
-    encoder.set_color(png::ColorType::Rgba);
-    // The preset called Fastest produces very large RGBA payloads for
-    // mostly white pages. Level 1 exploits long repeating pixel runs.
-    encoder.set_deflate_compression(png::DeflateCompression::Level(1));
-    encoder.set_filter(png::Filter::NoFilter);
-    encoder.write_header()?.write_image_data(pixels)?;
-    Ok(bytes)
 }
 
 fn request(id: &str, op: &CStr, input: &[u8], page: u32, width: u32) -> Result<Vec<u8>, String> {
@@ -177,25 +165,6 @@ mod tests {
             pdf.len()
         ));
         pdf.into_bytes()
-    }
-
-    #[test]
-    fn compresses_repeated_page_pixels_losslessly() {
-        let mut rgba = vec![255; 1024 * 768 * 4];
-        for row in (32..768).step_by(24) {
-            for x in 36..980 {
-                let offset = (row * 1024 + x) * 4;
-                rgba[offset..offset + 3].copy_from_slice(&[4, 19, 33]);
-            }
-        }
-        let bytes = encode_png(&rgba, 1024).unwrap();
-        assert!(bytes.len() < rgba.len() / 10);
-        let mut reader = png::Decoder::new(std::io::Cursor::new(bytes))
-            .read_info()
-            .unwrap();
-        let mut decoded = vec![0; reader.output_buffer_size().unwrap()];
-        reader.next_frame(&mut decoded).unwrap();
-        assert_eq!(decoded, rgba);
     }
 
     #[test]

@@ -1816,8 +1816,8 @@ export default function App() {
               {workspaceTabs
                 // Restored background readers mount lazily on first activation,
                 // avoiding a startup burst when the previous session had many
-                // PDFs open. Once hydrated, paper tabs stay warm to preserve
-                // their renderer session and visible page cache.
+                // PDFs open. Hydrated tabs retain their view state while
+                // the reader manages inactive rendering resources.
                 .filter((tab) => tab.kind === "paper"
                   ? hydratedPaperTabIds.has(tab.id)
                   : tab.id === activeWorkspaceTabId)

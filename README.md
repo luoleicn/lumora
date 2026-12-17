@@ -52,12 +52,14 @@ docs                # Project website and sync protocol documentation
   sudo apt install -y \
     libgtk-4-dev binutils libsecret-1-dev librsvg2-dev \
     build-essential pkg-config libdbus-1-dev libssl-dev patchelf file curl wget \
-    libnss3 libgbm1 xdg-desktop-portal poppler-utils
+    libnss3 libgbm1 xdg-desktop-portal poppler-utils libpoppler-glib8
   ```
 
   > `libsecret`, together with a Secret Service backend such as GNOME Keyring or KWallet, securely stores cloud sync credentials. Credential reads and writes fail if the desktop session has no running Secret Service.
 
-  `poppler-utils` provides commands such as `pdfinfo` and `pdftotext` for native PDF reading. It is also required for local development and when running the binary directly.
+  Linux uses `libpoppler-glib8` to keep PDF documents open in up to two rendering processes. Install it on the host when using the AppImage or running the binary directly. Keep `poppler-utils` installed for `pdfinfo` and `pdftotext`. Lumora falls back to `pdftocairo` if the library is unavailable or the page has a different crop box.
+
+  Linux packages include a lightweight `lumora-pdf-worker` executable. If you run the unpackaged build, keep it beside `lumora` to avoid loading Chromium libraries in the PDF workers. Without it, Lumora starts the same renderer through its desktop executable.
 - **Windows**: Windows 10/11 x64 is recommended. Install [Microsoft C++ Build Tools](https://visualstudio.microsoft.com/visual-cpp-build-tools/) with **Desktop development with C++**, including the MSVC compiler and Windows SDK, and install [Microsoft Edge WebView2 Runtime](https://developer.microsoft.com/microsoft-edge/webview2/). Use the MSVC Rust toolchain:
 
   ```powershell

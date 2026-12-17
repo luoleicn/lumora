@@ -35,8 +35,8 @@ describe("PDF render policy", () => {
       isLegacyWebKit: false
     })).toEqual({
       tier: "linux-unknown",
-      maxDevicePixelRatio: 1.25,
-      maxCanvasPixels: 5_000_000,
+      maxDevicePixelRatio: 2,
+      maxCanvasPixels: 8_000_000,
       overscanPages: 1,
       debounceZoom: true
     });
@@ -49,7 +49,7 @@ describe("PDF render policy", () => {
       linuxGraphicsTier: "discrete"
     })).toEqual({
       tier: "linux-discrete",
-      maxDevicePixelRatio: 2,
+      maxDevicePixelRatio: 3,
       maxCanvasPixels: 16_000_000,
       overscanPages: 1,
       debounceZoom: true
@@ -63,8 +63,8 @@ describe("PDF render policy", () => {
       linuxGraphicsTier: "software"
     })).toMatchObject({
       tier: "linux-software",
-      maxDevicePixelRatio: 1,
-      maxCanvasPixels: 4_000_000,
+      maxDevicePixelRatio: 2,
+      maxCanvasPixels: 6_000_000,
       overscanPages: 0
     });
   });
@@ -90,7 +90,7 @@ describe("PDF render policy", () => {
       linuxGraphicsTier: "hardware"
     })).toMatchObject({
       tier: "linux-hardware",
-      maxDevicePixelRatio: 1.5
+      maxDevicePixelRatio: 3
     });
   });
 
@@ -134,10 +134,10 @@ describe("PDF render policy", () => {
       linuxGraphicsTier: "hardware"
     });
 
-    expect(resolvePdfDevicePixelRatio(2, 1000, 1.3, policy)).toBe(1.5);
-    expect(resolvePdfDevicePixelRatio(2, 2500, 1.3, policy)).toBeCloseTo(Math.sqrt(6_000_000 / 8_125_000));
-    expect(resolvePdfDevicePixelRatio(2, 4000, 1.3, policy)).toBe(0.75);
-    expect(resolvePdfDevicePixelRatio(0, 1000, 1.3, policy)).toBe(1);
+    expect(resolvePdfDevicePixelRatio(2, 1000, 1.3, policy)).toBe(2);
+    expect(resolvePdfDevicePixelRatio(2, 2500, 1.3, policy)).toBeCloseTo(Math.sqrt(12_000_000 / 8_125_000));
+    expect(resolvePdfDevicePixelRatio(2, 5000, 1.3, policy)).toBe(0.75);
+    expect(resolvePdfDevicePixelRatio(0, 1000, 1.3, policy)).toBe(2);
   });
 
   it("preserves 2x Retina rendering on Intel Mac until the canvas budget is reached", () => {
@@ -149,5 +149,32 @@ describe("PDF render policy", () => {
     expect(resolvePdfDevicePixelRatio(2, 1000, 1.4, policy)).toBe(2);
     expect(resolvePdfDevicePixelRatio(2, 3000, 1.4, policy))
       .toBeCloseTo(Math.sqrt(8_000_000 / 12_600_000));
+  });
+
+  it("supersamples common Linux reading widths, including fractional and software displays", () => {
+    for (const tier of ["discrete", "hardware", "software", "unknown"] as const) {
+      const policy = buildPdfRenderPolicy({ platform: "Linux", isLegacyWebKit: false, linuxGraphicsTier: tier });
+      for (const scale of [1, 1.25, 1.5, 2]) {
+        expect(resolvePdfDevicePixelRatio(scale, 800, 1.4, policy)).toBe(2);
+      }
+      const ratio = resolvePdfDevicePixelRatio(1, 2200, 1.4, policy);
+      expect(2200 ** 2 * 1.4 * ratio ** 2).toBeLessThanOrEqual(policy.maxCanvasPixels + 1);
+    }
+    const linux = buildPdfRenderPolicy({ platform: "Linux", isLegacyWebKit: false, linuxGraphicsTier: "discrete" });
+    expect(resolvePdfDevicePixelRatio(2.5, 800, 1.4, linux)).toBe(2.5);
+    for (const platform of ["MacIntel", "Win32"]) {
+      const policy = buildPdfRenderPolicy({ platform, isLegacyWebKit: false });
+      expect(resolvePdfDevicePixelRatio(1, 800, 1.4, policy)).toBe(1);
+    }
+  });
+
+  it("keeps oversized Linux zooms inside the native raster limits", () => {
+    const linux = buildPdfRenderPolicy({ platform: "Linux", linuxGraphicsTier: "discrete", isLegacyWebKit: false });
+    for (const [width, ratio] of [[11000, 1.4], [4000, 60]]) {
+      const pixels = Math.round(width * resolvePdfDevicePixelRatio(2, width, ratio, linux));
+      const height = Math.ceil(pixels * ratio);
+      expect(pixels * height * 4).toBeLessThanOrEqual(128 * 1024 * 1024);
+      expect(height).toBeLessThan(32768);
+    }
   });
 });

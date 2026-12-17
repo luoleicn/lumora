@@ -8,6 +8,16 @@ import {
 } from "./nativePdfRenderer";
 
 describe("native PDF renderer", () => {
+  it("accepts only a single first sheet with a bounded total for partial metadata", () => {
+    const first = { sessionId: "doc", pages: [{ width: 612, height: 792 }] };
+    expect(decodeNativePdfDocumentInfo({ ...first, totalPages: 1000 }).totalPages).toBe(1000);
+    for (const totalPages of [0, 1, 2.5, 100001, "12"]) {
+      expect(() => decodeNativePdfDocumentInfo({ ...first, totalPages })).toThrow(/partial/);
+    }
+    expect(() => decodeNativePdfDocumentInfo({ ...first, totalPages: 3, pages: [...first.pages, ...first.pages] }))
+      .toThrow(/partial/);
+  });
+
   it("keeps Poppler on Linux and enables PDFKit only for macOS with native IPC", () => {
     expect(shouldUseNativePdfRenderer(buildPdfRenderPolicy({
       platform: "Linux x86_64",

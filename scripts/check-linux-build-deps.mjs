@@ -35,7 +35,7 @@ export function checkLinuxBuildDependencies(run = spawnSync) {
       + "Runtime libraries alone are insufficient; development packages are required, even with cached Cargo artifacts.\n"
       + "On Ubuntu / Debian, install the prerequisites and retry:\n"
       + "  sudo apt-get update\n"
-      + "  sudo apt-get install -y pkg-config libgtk-4-dev binutils libsecret-1-dev librsvg2-dev libdbus-1-dev build-essential libssl-dev patchelf file curl wget libnss3 libgbm1 xdg-desktop-portal poppler-utils\n"
+      + "  sudo apt-get install -y pkg-config libgtk-4-dev binutils libsecret-1-dev librsvg2-dev libdbus-1-dev build-essential libssl-dev patchelf file curl wget libnss3 libgbm1 xdg-desktop-portal poppler-utils libpoppler-glib8\n"
       + "For other distributions, see https://v3.tauri.app/develop/cef/",
     );
   }

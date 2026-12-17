@@ -32,6 +32,10 @@ export class PdfResourceCache<T> {
     this.bytes = 0;
   }
 
+  has(key: string): boolean {
+    return this.cache.has(key) || this.pending.has(key);
+  }
+
   get(key: string, load: () => Promise<T>, request: PdfRequest = {}): Promise<T> {
     if (request.signal?.aborted) return Promise.reject(request.signal.reason);
     const cached = this.cache.get(key);

@@ -84,7 +84,7 @@ jobs:
           sudo apt-get install -y \
             libgtk-4-dev binutils libsecret-1-dev librsvg2-dev \
             build-essential pkg-config libdbus-1-dev libssl-dev patchelf file curl wget \
-            libnss3 libgbm1 xdg-desktop-portal poppler-utils
+            libnss3 libgbm1 xdg-desktop-portal poppler-utils libpoppler-glib8
       - run: npm ci
       - name: Validate updater public key
         run: '! grep -q "REPLACE_WITH_TAURI_UPDATER_PUBLIC_KEY" apps/desktop/src-tauri/tauri.conf.json'

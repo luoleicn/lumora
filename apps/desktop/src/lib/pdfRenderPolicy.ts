@@ -41,32 +41,29 @@ const legacyWebKitPolicy: PdfRenderPolicy = {
 const linuxPolicies: Record<LinuxGraphicsTier, PdfRenderPolicy> = {
   discrete: {
     tier: "linux-discrete",
-    // Pages are rasterized by Poppler outside Chromium, so a discrete GPU
-    // machine can afford the same backing-store budget as modern macOS.
-    // Fractional caps below the display DPR blur HiDPI text on upscale.
-    maxDevicePixelRatio: 2,
+    maxDevicePixelRatio: 3,
     maxCanvasPixels: 16_000_000,
     overscanPages: 1,
     debounceZoom: true
   },
   hardware: {
     tier: "linux-hardware",
-    maxDevicePixelRatio: 1.5,
-    maxCanvasPixels: 6_000_000,
+    maxDevicePixelRatio: 3,
+    maxCanvasPixels: 12_000_000,
     overscanPages: 1,
     debounceZoom: true
   },
   software: {
     tier: "linux-software",
-    maxDevicePixelRatio: 1,
-    maxCanvasPixels: 4_000_000,
+    maxDevicePixelRatio: 2,
+    maxCanvasPixels: 6_000_000,
     overscanPages: 0,
     debounceZoom: true
   },
   unknown: {
     tier: "linux-unknown",
-    maxDevicePixelRatio: 1.25,
-    maxCanvasPixels: 5_000_000,
+    maxDevicePixelRatio: 2,
+    maxCanvasPixels: 8_000_000,
     overscanPages: 1,
     debounceZoom: true
   }
@@ -158,14 +155,23 @@ export function resolvePdfDevicePixelRatio(
   const safeDevicePixelRatio = Number.isFinite(devicePixelRatio) && devicePixelRatio > 0
     ? devicePixelRatio
     : 1;
-  const cappedDevicePixelRatio = Math.min(safeDevicePixelRatio, policy.maxDevicePixelRatio);
+  // XWayland can expose a 1x surface even on a scaled display. Rasterize
+  // fine glyphs at 2x before CEF downsamples the page, within the same
+  // memory limits used to plan adjacent pages.
+  const linux = policy.tier.startsWith("linux-");
+  const requested = linux ? Math.max(2, safeDevicePixelRatio) : safeDevicePixelRatio;
+  const cappedDevicePixelRatio = Math.min(requested, policy.maxDevicePixelRatio);
   const cssPixels = renderedWidth * renderedWidth * aspectRatio;
   if (!Number.isFinite(cssPixels) || cssPixels <= 0) {
     return cappedDevicePixelRatio;
   }
 
   const budgetedDevicePixelRatio = Math.sqrt(policy.maxCanvasPixels / cssPixels);
-  return Math.max(0.75, Math.min(cappedDevicePixelRatio, budgetedDevicePixelRatio));
+  const ratio = Math.max(0.75, Math.min(cappedDevicePixelRatio, budgetedDevicePixelRatio));
+  if (!linux) return ratio;
+  // At extreme zoom the usual 0.75 minimum can exceed the worker's
+  // 128 MiB bitmap or 32767-row limit. Leave room for pixel rounding.
+  return Math.min(ratio, Math.sqrt(32_000_000 / cssPixels), 32_000 / (renderedWidth * aspectRatio));
 }
 
 function isLinux(platform?: string, userAgent?: string) {

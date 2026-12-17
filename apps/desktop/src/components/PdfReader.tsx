@@ -7,10 +7,12 @@ import { Languages, MessageSquare, StickyNote, Trash2, X } from "lucide-react";
 import type { Annotation, FileAsset, NoteContent, NoteDraft, Paper } from "@lumora/shared";
 import { clamp01, mergeNearbyRects, normalizeRect } from "@lumora/shared";
 import { PdfDecodedPages } from "../lib/pdfDecodedPages";
+import { popplerSelectionRects } from "../lib/popplerTextLayer";
 import { MacPdfPage } from "./MacPdfPage";
 import { usePdfKitLayers } from "../hooks/usePdfKitLayers";
 import { usePdfMemoryPressure } from "../hooks/usePdfMemoryPressure";
 import { budgetPages, measurePageBytes, type PageMotion } from "../lib/pdfPageBudget";
+import { planPdfTiles } from "../lib/pdfTiles";
 import { usePdfRenderWindow } from "../hooks/usePdfRenderWindow";
 import { NativePdfPage } from "./NativePdfPage";
 import { NativePdfTextLayer } from "./NativePdfTextLayer";
@@ -18,11 +20,13 @@ import { createId } from "../lib/id";
 import { resolveNoteDraft } from "../lib/annotationNotes";
 import { RichNoteEditor } from "./RichNoteEditor";
 import {
-  closePdfKitDocument,
+  closeNativePdfDocument,
+  completeNativePdfDocument,
   type MacPdfEngine,
   normalizeNativePdfPixelWidth,
   openNativePdfDocument,
   openNativePdfPath,
+  renderNativePdfPage,
   findInNativePdfText,
   shouldUseNativePdfRenderer,
   type NativePdfDocumentInfo,
@@ -169,7 +173,9 @@ const colors = ["#ffe45c", "#8ee6a8", "#82cfff", "#ffadad"];
 const pdfViewEvent = "lumora-pdf-view-command";
 const minZoom = 0.5;
 const maxZoom = 3;
-const zoomCommitDelayMs = 160;
+const webKitZoomDelayMs = 160;
+const linuxZoomDelayMs = 48;
+const fitPageWidth = (viewportWidth: number) => Math.max(420, viewportWidth - 56);
 const viewStateCommitDelayMs = 200;
 const initialPageRange: PdfPageRange = { start: 0, end: -1 };
 let activePdfRenderPolicy = detectPdfRenderPolicy(isLegacyWebKit);
@@ -225,10 +231,13 @@ function PdfReaderComponent({
   const [pendingScrollIntent, setPendingScrollIntent] = useState<PdfScrollIntent>();
   const useNativePageRenderer = nativePdfEnabled;
   const nativePdfSessionId = nativeRenderer.status === "ready" ? nativeRenderer.document.sessionId : undefined;
+  const firstSheetOnly = nativeRenderer.status === "ready" && nativeRenderer.document.totalPages !== undefined;
   const memoryPressure = usePdfMemoryPressure();
   const recentPages = useMemo(
-    () => active && usingPdfKit && !usingLayers && nativePdfSessionId ? new PdfDecodedPages() : undefined,
-    [active, usingPdfKit, usingLayers, nativePdfSessionId]
+    () => active && !usingLayers && nativePdfSessionId
+      ? new PdfDecodedPages(usingPdfKit ? undefined : 15_000)
+      : undefined,
+    [active, usingLayers, usingPdfKit, nativePdfSessionId]
   );
   useLayoutEffect(() => recentPages?.setPressure(memoryPressure), [recentPages, memoryPressure]);
   // Passive cleanup runs after child layout cleanups have returned the URLs.
@@ -306,9 +315,11 @@ function PdfReaderComponent({
     } : undefined;
   }, [documentFile]);
   const renderedPageWidth = pageWidth * zoom;
+  // Keep navigation and find disabled until all page offsets are exact.
+  const layoutPages = firstSheetOnly ? 1 : numPages;
   const pageMetrics = useMemo(
-    () => buildPdfPageMetrics(numPages, renderedPageWidth, pageAspectRatios),
-    [numPages, pageAspectRatios, renderedPageWidth]
+    () => buildPdfPageMetrics(layoutPages, renderedPageWidth, pageAspectRatios),
+    [layoutPages, pageAspectRatios, renderedPageWidth]
   );
   // react-pdf captures Document.onItemClick only on its first render. Keep the
   // callback stable and expose all mutable navigation inputs through refs so
@@ -328,8 +339,8 @@ function PdfReaderComponent({
   const mountedIndexes = useMemo(() => {
     // Keep the parsed PDF document warm for fast tab switching, but release
     // hidden canvases, text layers and native page images immediately.
-    return listMountedPdfPageIndexes(numPages, pageRange, active);
-  }, [active, numPages, pageRange]);
+    return listMountedPdfPageIndexes(layoutPages, pageRange, active);
+  }, [active, layoutPages, pageRange]);
 
   const [screenScale, setScreenScale] = useState(() => window.devicePixelRatio || 1);
   const motion = useRef<PageMotion>({ direction: 1, fast: false });
@@ -342,8 +353,8 @@ function PdfReaderComponent({
         screenScale, pdfRenderPolicy), { direction, fast }, memoryPressure);
   }, [nativePdfEnabled, pdfRenderPolicy, mountedIndexes, visibleRange, renderedPageWidth,
     pageAspectRatios, screenScale, direction, fast, memoryPressure]);
-  const { pages: virtualPageIndexes, settle: settleMacPage } = usePdfRenderWindow(
-    pdfRenderPolicy.macWebKit ? nativePdfSessionId ?? pdfDocument : undefined,
+  const { pages: virtualPageIndexes, settle: settlePage } = usePdfRenderWindow(
+    nativePdfSessionId ?? (pdfRenderPolicy.macWebKit ? pdfDocument : undefined),
     plan.indexes, visibleRange, renderedPageWidth, screenScale, plan.order, fast
   );
   const recordPageRatio = useCallback((index: number, ratio: number) => {
@@ -441,7 +452,7 @@ function PdfReaderComponent({
   const layoutKey = useMemo(() => ({ pageMetrics, virtualPageIndexes, screenScale }),
     [pageMetrics, virtualPageIndexes, screenScale]);
   const syncLayers = usePdfKitLayers(
-    active && usingLayers ? nativePdfSessionId : undefined, scrollRef, settleMacPage,
+    active && usingLayers ? nativePdfSessionId : undefined, scrollRef, settlePage,
     () => switchEngineRef.current("pdfkit-png", true), layoutKey
   );
   useEffect(() => {
@@ -450,11 +461,11 @@ function PdfReaderComponent({
     return () => window.clearTimeout(timer);
   }, [rendererNotice]);
 
-  // A hidden PDFKit tab keeps its scroll and zoom, but doesn't need an
-  // open PDFDocument, a text document, or an immutable file snapshot.
-  const suspendPdfKit = usingPdfKit && !active;
+  // File-backed readers can restore from the versioned snapshot cache.
+  // Keep legacy Linux uploads open to avoid retransferring the full PDF.
+  const suspendNative = !active && (usingPdfKit || hasNativePdfPath);
   useEffect(() => {
-    if (suspendPdfKit) {
+    if (suspendNative) {
       if (!scrollCoordinatorRef.current.isRestoring) {
         initialScrollRestoreRef.current = scrollRef.current?.scrollTop ?? initialScrollRestoreRef.current;
       }
@@ -471,15 +482,50 @@ function PdfReaderComponent({
 
     let cancelled = false;
     let opened: string | undefined;
-    setNativeRenderer({ status: "loading" });
+    const initial = new AbortController();
+    setNativeRenderer((current) => current.status === "loading" ? current : { status: "loading" });
+    // The first open runs before React has committed the viewport measurement.
+    // Only start sheet one for a fit-width open at the top of the document.
+    const viewport = scrollRef.current?.clientWidth;
+    const firstPageWidth = !usingPdfKit && viewport && !initialScrollRestoreRef.current
+      && !viewState?.scrollTop && (viewState?.zoom ?? zoomRef.current) === 1
+      ? Math.round(fitPageWidth(viewport) * Math.max(2, window.devicePixelRatio || 1))
+      : undefined;
     const openDocument = hasNativePdfPath
-      ? openNativePdfPath(fileStorageDirectory!, storedPdfFileName!)
+      ? openNativePdfPath(fileStorageDirectory!, storedPdfFileName!, firstPageWidth)
       : openNativePdfDocument(fileData!);
-    void openDocument.then((document) => {
-      if (usingPdfKit) opened = document.sessionId;
+    void openDocument.then(async (document) => {
+      opened = document.sessionId;
       if (cancelled) {
-        if (opened) closePdfKitDocument(opened);
+        closeNativePdfDocument(opened);
         return;
+      }
+      if (document.totalPages !== undefined) {
+        const first = document.pages[0];
+        const aspect = first.height / first.width;
+        const cssWidth = renderedPageWidthRef.current;
+        const ratio = resolvePdfDevicePixelRatio(window.devicePixelRatio, cssWidth, aspect, activePdfRenderPolicy);
+        // Start image IPC before the next React commit. NativePdfPage joins
+        // this same request and can decode while the page tree is loading.
+        const pixels = renderNativePdfPage(opened, 1, cssWidth * ratio, { visible: true, signal: initial.signal })
+          .catch(() => {}); // The mounted page handles errors and retries.
+        setNativeRenderer({ status: "ready", document });
+        setNumPages(0);
+        setPageAspectRatios({ 0: aspect });
+        setVisibleRange({ start: 0, end: 0 });
+        setPageRange({ start: 0, end: 0 });
+        // Let the first render reach the decoder before starting another
+        // pdfinfo process. A slow or queued paint must not block navigation.
+        let deadline: number | undefined;
+        await Promise.race([pixels, new Promise<void>((resolve) => {
+          deadline = window.setTimeout(resolve, 32);
+        })]);
+        window.clearTimeout(deadline);
+        if (cancelled) return;
+        document = await completeNativePdfDocument(document);
+        if (cancelled) return;
+        // Preserve scrolling that took place while only sheet one was ready.
+        initialScrollRestoreRef.current = scrollRef.current?.scrollTop ?? 0;
       }
       setNativeRenderer({ status: "ready", document });
       setNumPages(document.pages.length);
@@ -489,6 +535,11 @@ function PdfReaderComponent({
       ])));
     }).catch((error) => {
       if (!cancelled) {
+        initial.abort();
+        if (opened) {
+          closeNativePdfDocument(opened);
+          opened = undefined;
+        }
         const message = error instanceof Error ? error.message : String(error);
         console.warn("Native PDF renderer unavailable.", error);
         if (usingPdfKit) fallbackToPdfJs();
@@ -497,9 +548,10 @@ function PdfReaderComponent({
     });
     return () => {
       cancelled = true;
-      if (opened) closePdfKitDocument(opened);
+      initial.abort();
+      if (opened) closeNativePdfDocument(opened);
     };
-  }, [fileData, fileStorageDirectory, hasNativePdfPath, nativePdfEnabled, storedPdfFileName, paper?.id, usingPdfKit, fallbackToPdfJs, suspendPdfKit]);
+  }, [fileData, fileStorageDirectory, hasNativePdfPath, nativePdfEnabled, storedPdfFileName, paper?.id, usingPdfKit, fallbackToPdfJs, suspendNative]);
 
   useLayoutEffect(() => {
     const element = scrollRef.current;
@@ -510,7 +562,7 @@ function PdfReaderComponent({
     const resize = () => {
       if (!element.clientWidth || !element.clientHeight) return;
       setScreenScale(window.devicePixelRatio || 1);
-      setPageWidth(Math.max(420, element.clientWidth - 56));
+      setPageWidth(fitPageWidth(element.clientWidth));
       setViewportHeight(Math.max(1, element.clientHeight));
     };
     resize();
@@ -658,7 +710,7 @@ function PdfReaderComponent({
     const list = previewListRef.current;
     const scroll = scrollRef.current;
     const preview = zoomPreview.current;
-    if (!active && pdfRenderPolicy.macWebKit && pendingZoomRef.current !== undefined) {
+    if (!active && pendingZoomRef.current !== undefined) {
       clearZoomPreview();
       commitPendingZoom();
     }
@@ -923,7 +975,7 @@ function PdfReaderComponent({
     setActiveMatchIndex(-1);
     searchTargetsRef.current = [];
     pendingFindDirection.current = undefined;
-    const pending = !!(query && active && (pdfDocument || nativePdfSessionId));
+    const pending = !!(query && active && (pdfDocument || (nativePdfSessionId && numPages > 0)));
     onPdfSearchUpdate?.({ totalMatches: 0, activeMatchIndex: -1, pending });
     if (!query || !pending) return;
 
@@ -1254,7 +1306,7 @@ function PdfReaderComponent({
     pendingZoomRef.current = undefined;
     onViewStateChangeRef.current?.(resolvePdfExitViewState({
       pendingViewState: pending,
-      // An inactive PDFKit tab has released its pages, so its DOM scroll
+      // A suspended native tab has released its pages, so its DOM scroll
       // height can be zero even though it has a nonzero saved position.
       currentScrollTop: scrollCoordinatorRef.current.isRestoring
         ? initialScrollRestoreRef.current : scrollRef.current?.scrollTop,
@@ -1420,7 +1472,8 @@ function PdfReaderComponent({
       window.clearTimeout(zoomCommitTimerRef.current);
     }
     // A paused WebKit gesture is still live. Only wheel events lack an end signal.
-    zoomCommitTimerRef.current = pinching ? undefined : window.setTimeout(commitPendingZoom, zoomCommitDelayMs);
+    const delay = pdfRenderPolicy.tier.startsWith("linux-") ? linuxZoomDelayMs : webKitZoomDelayMs;
+    zoomCommitTimerRef.current = pinching ? undefined : window.setTimeout(commitPendingZoom, delay);
   }
 
   function commitPendingZoom() {
@@ -1579,14 +1632,19 @@ function PdfReaderComponent({
                     ) : (
                       <NativePdfPage
                         recentPages={recentPages}
-                        onSettled={usingPdfKit ? settleMacPage : undefined}
+                        viewportAspect={!usingPdfKit && zoom > 1 && !memoryPressure ? pageAspectRatios[index] : undefined}
+                        tilePlan={usingPdfKit ? undefined : planPdfTiles(
+                          renderedPageWidth, pageAspectRatios[index] ?? defaultPdfPageAspectRatio,
+                          zoom, screenScale, pdfRenderPolicy
+                        )}
+                        onSettled={settlePage}
                         onFailure={usingPdfKit ? fallbackToPdfJs : undefined}
                         visible={index >= visibleRange.start && index <= visibleRange.end}
                         sessionId={nativeRenderer.document.sessionId}
                         pageNumber={index + 1}
                         cssWidth={renderedPageWidth}
                         devicePixelRatio={resolvePdfDevicePixelRatio(
-                          window.devicePixelRatio || 1,
+                          screenScale,
                           renderedPageWidth,
                           pageAspectRatios[index] ?? defaultPdfPageAspectRatio,
                           pdfRenderPolicy
@@ -1594,7 +1652,8 @@ function PdfReaderComponent({
                       />
                     )}
                   </div>
-                  <NativePdfTextLayer
+                  {!firstSheetOnly && <NativePdfTextLayer
+                    engine={usingPdfKit ? "pdfkit" : "poppler"}
                     visible={index >= visibleRange.start && index <= visibleRange.end}
                     sessionId={nativeRenderer.document.sessionId}
                     pageNumber={index + 1}
@@ -1605,7 +1664,7 @@ function PdfReaderComponent({
                     pageCount={nativeRenderer.document.pages.length}
                     onInternalLink={handleNativePdfInternalLink}
                     onExternalLink={handleNativePdfExternalLink}
-                  />
+                  />}
                   <AnnotationOverlay
                     annotations={visibleAnnotations.filter((annotation) => annotation.pageIndex === index)}
                     onMoveAnnotation={(annotation, position) => onCreateAnnotation(moveNoteMarker(annotation, position))}
@@ -1670,7 +1729,7 @@ function PdfReaderComponent({
                         )}
                         onLoad={recordPageRatio}
                         onTextReady={handleTextReady}
-                        onSettled={settleMacPage}
+                        onSettled={settlePage}
                       />
                     ) : (
                       <Page
@@ -2448,7 +2507,8 @@ function readCurrentSelection(container: HTMLElement | null): PendingSelection |
   }
 
   const range = selection.getRangeAt(0);
-  const clientRects = Array.from(range.getClientRects()).filter((rect) => rect.width > 2 && rect.height > 2);
+  const clientRects = popplerSelectionRects(range)
+    ?? Array.from(range.getClientRects()).filter((rect) => rect.width > 2 && rect.height > 2);
   const pages = Array.from(container.querySelectorAll<HTMLElement>("[data-page-index]"));
   const grouped = new Map<number, Annotation["rects"]>();
 

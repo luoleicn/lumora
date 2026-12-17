@@ -3206,6 +3206,7 @@ dependencies = [
  "cc",
  "dirs 6.0.0",
  "flate2",
+ "gio 0.22.11",
  "glib 0.22.11",
  "hex",
  "hmac",
@@ -3214,6 +3215,7 @@ dependencies = [
  "keyring",
  "libc",
  "lopdf",
+ "lumora-pdf-renderer",
  "objc2-app-kit",
  "objc2-web-kit",
  "percent-encoding",
@@ -3222,6 +3224,7 @@ dependencies = [
  "regex",
  "reqwest",
  "rusqlite",
+ "rustix",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -3234,8 +3237,21 @@ dependencies = [
  "tauri-plugin-window-state",
  "tauri-runtime-cef",
  "tauri-runtime-wry",
+ "tempfile",
  "tokio",
  "uuid",
+]
+
+[[package]]
+name = "lumora-pdf-renderer"
+version = "0.1.0"
+dependencies = [
+ "cairo-rs 0.22.11",
+ "glib 0.22.11",
+ "libc",
+ "libloading 0.9.1",
+ "png 0.18.1",
+ "serde",
 ]
 
 [[package]]
