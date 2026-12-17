@@ -18,7 +18,7 @@
       <a class="hide-sm" href="index.html#features">功能</a>
       <a class="hide-sm" href="features.html" aria-current="page" style="color:var(--text);font-weight:600">功能详解</a>
       <a class="hide-sm" href="index.html#start">快速开始</a>
-      <a class="nav-cta" href="https://github.com/luoleicn/lumora/releases">下载</a>
+      <a class="nav-cta" href="https://github.com/luoleicn/lumora/releases/latest">下载</a>
     </nav>
   </div>
 </header>
@@ -28,7 +28,7 @@
     <section class="page-hero">
       <span class="badge">✦ 完整功能清单</span>
       <h1>lumora <span class="grad">功能详解</span></h1>
-      <p class="lead">从文献入库到深度阅读，从全库检索到多设备同步。下面是 lumora 当前版本已经可用的全部功能，按使用场景分为九个部分。</p>
+      <p class="lead">按使用场景查看文献整理、PDF 阅读与批注、全文检索和跨设备同步等功能。首次安装可直接查看<a href="#platform" style="color:var(--accent);font-weight:600">平台支持与安装要求</a>。</p>
     </section>
 
     <nav class="toc" aria-label="章节导航">
@@ -120,37 +120,38 @@
     <section id="reader">
       <div class="section-head">
         <div class="kicker">02 · PDF 阅读</div>
-        <h2>为长时间阅读调优的渲染管线</h2>
-        <p>双渲染引擎、页面虚拟化、按平台与显卡分级的渲染策略，以及会记住你读到哪里的阅读位置。</p>
+        <h2>阅读长文档，放大图表看细节</h2>
+        <p>滚动时优先显示窗口内的页面，缩放时保留当前画面，等清晰图像就绪后再替换。每篇论文单独记录阅读位置和缩放比例。</p>
       </div>
       <div class="grid">
         <div class="card">
           <div class="ic"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/></svg></div>
-          <h3>双渲染引擎</h3>
+          <h3>各平台的 PDF 阅读器</h3>
           <ul>
-            <li>macOS 与 Windows 使用 PDF.js 渲染</li>
-            <li>Linux 使用 Chromium CEF 显示界面，Rust 调用 Poppler 渲染 PDF 页面</li>
-            <li>两条路径都有真实文本层，选中、复制、批注、查找一致可用</li>
+            <li><strong>macOS</strong> 默认使用 PDFKit 原生图层。可在 <strong>View → PDF Renderer</strong> 中切换到 PDFKit (PNG) 或 PDF.js</li>
+            <li><strong>Linux</strong> 使用 Chromium CEF 显示界面，由独立的 Poppler 渲染进程绘制 PDF，翻页时可复用已打开的文档</li>
+            <li><strong>Windows</strong> 使用 PDF.js 渲染页面</li>
+            <li>三端均可在含文本层的 PDF 中选字、复制、批注和查找</li>
           </ul>
         </div>
         <div class="card">
           <div class="ic"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2v4"/><path d="m16.2 7.8 2.9-2.9"/><path d="M18 12h4"/><path d="m16.2 16.2 2.9 2.9"/><path d="M12 18v4"/><path d="m4.9 19.1 2.9-2.9"/><path d="M2 12h4"/><path d="m4.9 4.9 2.9 2.9"/></svg></div>
-          <h3>自适应渲染策略</h3>
+          <h3>首屏加载与滚动</h3>
           <ul>
-            <li>按运行环境分级：现代 WebKit、旧版 WebKit、Linux 独显 / 集显 / 软件渲染</li>
-            <li>每一级各自决定最大设备像素比、画布像素上限、预渲染页数与缩放去抖</li>
-            <li>Linux 显卡等级由原生代码探测 DRM/sysfs 得出，不靠猜</li>
-            <li>页面虚拟化：只挂载可见页与少量预渲染页，总高度由各页宽高比预先算出，滚动条不跳</li>
+            <li>Linux 在适应窗口宽度（Fit Width）模式下打开本地 PDF 时，可先显示首页，同时在后台读取其余页面的尺寸</li>
+            <li>从上次读到的地方继续时，阅读器会先确认每页的实际高度，再定位到原处</li>
+            <li>滚动时优先绘制可见页，再按滚动方向和可用内存预加载相邻页</li>
+            <li>macOS 和 Linux 收到系统内存压力通知后会减少预加载，释放闲置缓存</li>
           </ul>
         </div>
         <div class="card">
           <div class="ic"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/><path d="M11 8v6"/><path d="M8 11h6"/></svg></div>
-          <h3>缩放</h3>
+          <h3>缩放与清晰度</h3>
           <ul>
-            <li>触控板双指捏合缩放（macOS 原生放大手势）</li>
-            <li><kbd>Ctrl</kbd> + 滚轮无级缩放（macOS 上是 <kbd>⌃</kbd>，不是 <kbd>⌘</kbd>）</li>
-            <li>菜单预设 75% / 90% / 100% / 110% / 125% / 150% / 175% / 200%</li>
-            <li>按宽度适配 <kbd>⌘;</kbd>，同时复位系统级放大</li>
+            <li>按住 <kbd>Ctrl</kbd> 滚动鼠标滚轮，围绕指针位置缩放。macOS 还支持触控板双指捏合</li>
+            <li>Linux 放大页面时可先绘制正在看的区域，再补齐整页。高倍放大时，支持硬件加速的设备可分块加载高清细节</li>
+            <li>在 <strong>View → Zoom</strong> 中选择 75% 至 200% 的预设比例</li>
+            <li>按 <kbd>⌘;</kbd> 或 <kbd>Ctrl+;</kbd> 恢复按窗口宽度显示</li>
           </ul>
         </div>
         <div class="card">
@@ -168,7 +169,8 @@
           <h3>文档内查找</h3>
           <ul>
             <li><kbd>⌘F</kbd> 打开查找条，全文范围搜索</li>
-            <li>显示命中计数（如「3 / 12」），无结果时明确提示</li>
+            <li>macOS 默认阅读器和 Linux 阅读器可先高亮当前页面的匹配文字，再统计全文结果</li>
+            <li>显示当前位置和匹配总数，例如「3 / 12」。无结果时会给出提示</li>
             <li><kbd>Enter</kbd> / <kbd>Shift</kbd>+<kbd>Enter</kbd> 或按钮切换上下一个，当前命中单独高亮</li>
             <li><kbd>Esc</kbd> 关闭</li>
           </ul>
@@ -177,10 +179,10 @@
           <div class="ic"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/><path d="M12 7v5l4 2"/></svg></div>
           <h3>阅读位置与多标签</h3>
           <ul>
-            <li>每篇论文各自记住滚动位置与缩放比例，退出时提交（含 macOS <kbd>⌘Q</kbd>），重启原样恢复</li>
-            <li>常驻 Documents 标签 + 每篇论文一个标签，可拖拽重排</li>
-            <li><kbd>⌘1</kbd> 回到列表，<kbd>⌘2</kbd>–<kbd>⌘9</kbd> 切到第 N 篇，<kbd>⌘W</kbd> 关闭当前标签</li>
-            <li>大文件按需分段读取，不必先把整份 PDF 载入内存</li>
+            <li>每篇论文在独立标签页打开，可拖动标签调整顺序</li>
+            <li><kbd>⌘1</kbd> 回到 Documents 列表，<kbd>⌘2</kbd>–<kbd>⌘9</kbd> 切换标签，<kbd>⌘W</kbd> 关闭当前标签</li>
+            <li>切到其他标签时释放后台页面图像，切回时按保存的位置和比例恢复阅读</li>
+            <li>重启后先加载当前论文，其他论文在首次切换到对应标签时加载</li>
           </ul>
         </div>
       </div>
@@ -198,7 +200,8 @@
           <div class="ic"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4z"/></svg></div>
           <h3>选中即标注</h3>
           <ul>
-            <li>选中文本弹出菜单：四种颜色、<strong>高亮</strong>、<strong>笔记</strong>、编辑笔记、翻译、删除</li>
+            <li>用鼠标拖选文字，松开后可选高亮颜色、添加笔记或翻译选段</li>
+            <li>Linux 按 PDF 中的文字位置绘制选区，支持中英文跨行和反向拖选。放大正文后也能选取一行中的部分文字</li>
             <li>笔记 = 高亮 + 评论 + 一枚可拖动的便签图钉，放在你顺手的位置</li>
             <li>点开图钉就是可编辑的笔记本身，右下角可拖动缩放，改完点别处即存</li>
             <li>笔记可以退回成普通高亮，不必删了重画</li>
@@ -208,7 +211,7 @@
           <div class="ic"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="2"/><path d="M9 3v18"/><path d="M3 9h18"/></svg></div>
           <h3>坐标与原文保护</h3>
           <ul>
-            <li>标注存为 0–1 归一化矩形，缩放与换设备都不会错位</li>
+            <li>按标注在页面中的相对位置保存坐标，缩放时高亮区域随正文一起调整</li>
             <li>同时保存被标注的原文引文</li>
             <li>每条标注记录来源文件的 SHA-256：文件被换成另一版时坐标自动隐藏，但引文与评论完整保留，不会画在错误的位置上</li>
           </ul>
@@ -336,7 +339,7 @@
           <div class="ic"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 10h-1.26A8 8 0 1 0 9 20h9a5 5 0 0 0 0-10z"/></svg></div>
           <h3>七牛云 Kodo 私有桶同步</h3>
           <ul>
-            <li><strong>无中间服务器</strong>：填自己的 AccessKey / SecretKey / 桶名 / 区域 / 私有域名，客户端直连；SecretKey 存操作系统钥匙串（macOS Keychain、Windows 凭据管理器、Linux Secret Service），不落盘</li>
+            <li>填写 AccessKey、SecretKey、桶名、区域和私有域名后，客户端直连你的存储桶。SecretKey 由系统密钥管理器保存</li>
             <li>协议 v1：<code>protocol.json</code> 元信息、按设备记录同步头、gzip 压缩的不可变变更批次、内容寻址的 blob 存储</li>
             <li>增量同步：按游标只拉新增变更；普通字段后写胜出，文件夹归属用 HLC 逻辑时钟版本与移动屏障保序，避免多端来回横跳</li>
             <li><strong>arXiv 来源的 PDF 不上传</strong>，同步的只是锁定版本的编号，需要时按编号重新下载，省流量也省空间</li>
@@ -509,40 +512,43 @@
     <section id="platform">
       <div class="section-head">
         <div class="kicker">09 · 平台支持</div>
-        <h2>三平台，各自用原生方案</h2>
-        <p>当前开发重心是 macOS，其次 Linux。各平台的密钥存储与 PDF 渲染都走系统原生能力。</p>
+        <h2>选择适合你电脑的安装包</h2>
+        <p>macOS 和 Linux 是并列的主要桌面平台。Windows 也提供正式安装包。请在<a href="https://github.com/luoleicn/lumora/releases/latest" style="color:var(--accent);font-weight:600">最新正式版</a>的 Assets 中按系统和处理器选择文件。</p>
       </div>
       <div class="table-scroll">
         <table class="spec-table">
-          <thead><tr><th>平台</th><th>安装包</th><th>PDF 渲染</th><th>密钥存储</th><th>平台特有</th></tr></thead>
+          <thead><tr><th>平台</th><th>安装包</th><th>默认 PDF 渲染</th><th>密钥存储</th><th>安装与使用</th></tr></thead>
           <tbody>
             <tr>
               <td>macOS</td>
-              <td>DMG（Apple Silicon 与 Intel 各一份）</td>
-              <td>PDF.js</td>
+              <td>DMG（arm64 / x64）</td>
+              <td>PDFKit 原生图层</td>
               <td>Keychain</td>
-              <td>触控板捏合缩放、原生菜单约定、<kbd>⌘Q</kbd> 退出前保存阅读进度</td>
+              <td>Apple Silicon 选 arm64，Intel 选 x64。打开 DMG 后将 lumora 拖入「应用程序」</td>
             </tr>
             <tr>
               <td>Linux</td>
-              <td>.deb 与 AppImage</td>
-              <td>原生 poppler 渲染</td>
+              <td>.deb / AppImage（amd64）</td>
+              <td>Poppler</td>
               <td>Secret Service</td>
-              <td>内置 Chromium CEF，需 GTK 4、X11 或 XWayland、libsecret 与 poppler-utils</td>
+              <td>Ubuntu 推荐用 APT 安装 .deb。运行时需要 GTK 4、X11 或 XWayland，保存同步密钥还需要 libsecret 和 Secret Service</td>
             </tr>
             <tr>
               <td>Windows</td>
-              <td>MSI 与 NSIS 安装器</td>
+              <td>MSI / EXE（x64）</td>
               <td>PDF.js</td>
               <td>凭据管理器</td>
-              <td>更新以静默模式安装</td>
+              <td>选择 .msi 或 -setup.exe 安装。界面使用 Microsoft Edge WebView2</td>
             </tr>
           </tbody>
         </table>
       </div>
       <div class="callout">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><path d="M12 16v-4"/><path d="M12 8h.01"/></svg>
-        <p>Linux 上若未安装 <code>poppler-utils</code>，阅读器会提示安装后重启；deb / rpm 包已把它声明为依赖。</p>
+        <div>
+          <p><strong>Linux 安装</strong>　通过 APT 安装 .deb 时会自动安装 Poppler 依赖。使用 AppImage 时请安装 <code>poppler-utils</code> 和 Poppler GLib（Ubuntu 24.04 的包名为 <code>libpoppler-glib8t64</code>）。缺少 GLib 绑定时，阅读器会尝试用 <code>pdftocairo</code> 绘制整页。</p>
+          <p><strong>从源码构建</strong>　Linux 需要 GTK 4.14 或更高版本的开发库，详见<a href="https://github.com/luoleicn/lumora/blob/main/README.zh-CN.md" style="color:var(--accent);font-weight:600">构建说明</a>。</p>
+        </div>
       </div>
 
       <div class="section-head" style="margin-top:56px;margin-bottom:26px">
@@ -556,18 +562,19 @@
         <span class="chip">TypeScript</span>
         <span class="chip">Vite</span>
         <span class="chip">SQLite FTS5</span>
+        <span class="chip">PDFKit</span>
+        <span class="chip">Poppler</span>
         <span class="chip">PDF.js</span>
-        <span class="chip">poppler</span>
         <span class="chip">七牛云 Kodo</span>
         <span class="chip">本地优先</span>
       </div>
     </section>
 
     <div class="final">
-      <h2>下载即可用上以上全部功能</h2>
-      <p>开源、本地优先、尊重隐私。数据存在你自己的机器和你自己的存储桶里。</p>
+      <h2>开始使用 lumora</h2>
+      <p>文献默认保存在本机。需要在多台设备上阅读时，可连接自己的私有存储桶。</p>
       <div class="cta-row">
-        <a class="btn btn-primary" href="https://github.com/luoleicn/lumora/releases">
+        <a class="btn btn-primary" href="https://github.com/luoleicn/lumora/releases/latest">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
           下载最新版本
         </a>
@@ -582,7 +589,7 @@
     <a class="brand" href="index.html"><img src="assets/lumora-logo-128.png" alt="" style="width:24px;height:24px;border-radius:6px;vertical-align:middle;margin-right:8px" />lumora</a>
     <div class="foot-links">
       <a href="https://github.com/luoleicn/lumora">源代码</a>
-      <a href="https://github.com/luoleicn/lumora/releases">下载</a>
+      <a href="https://github.com/luoleicn/lumora/releases/latest">下载</a>
       <a href="https://github.com/luoleicn/lumora/issues">反馈问题</a>
     </div>
   </div>

@@ -7,6 +7,7 @@ Named after Lumos + Aurora, lumora is a **local-first** desktop literature manag
 ## Project Links
 
 - Project website (GitHub Pages): <https://luoleicn.github.io/lumora/>
+- [Download the latest stable release](https://github.com/luoleicn/lumora/releases/latest) for macOS, Linux or Windows.
 - Source code: <https://github.com/luoleicn/lumora>
 
 ## Features
@@ -19,12 +20,14 @@ Named after Lumos + Aurora, lumora is a **local-first** desktop literature manag
 - **Private cloud sync**: A native Tauri sync engine connects directly to each user's own **private Qiniu Kodo bucket**, with incremental sync and content-addressed storage. arXiv PDFs are reconstructed from pinned versions without uploading duplicate files.
 - **arXiv support**: Import by arXiv ID or URL with automatic PDF downloads, search arXiv by title, or find a paper in your local library by its arXiv ID or link.
 - **Mendeley import**: Connect through OAuth to incrementally sync document metadata, folders, and attachments.
-- **Native macOS integration**: Native menus and keyboard shortcuts, plus two-finger trackpad zoom for PDFs (`allowsMagnification`).
+- **macOS** uses PDFKit native layers by default and supports native menus, keyboard shortcuts and trackpad pinch zoom. Choose **View → PDF Renderer** to switch to PDFKit (PNG) or PDF.js.
+- **Linux** can display the first page of a local PDF in Fit Width mode while the remaining page sizes load. When you zoom in, the reader can sharpen the visible area first and render large pages in tiles. Inactive tabs release page images and keep your reading position.
 
 ## Technology Stack
 
 - **Desktop shell**: Tauri 3 Alpha (Rust)
-- **Frontend**: React 19 + TypeScript + Vite 7, with `pdfjs-dist` / `react-pdf` for PDF rendering
+- **Frontend** uses React 19, TypeScript and Vite 7.
+- **PDF rendering** uses PDFKit by default on macOS, Poppler on Linux and PDF.js (`pdfjs-dist` / `react-pdf`) on Windows. PDF.js is also available on macOS.
 - **Local storage**: Native SQLite (`rusqlite`, bundled) and files on disk
 - **Cloud sync**: Qiniu Kodo (`qiniu-sdk`), with credentials stored in the system keychain (`keyring`)
 - **Shared domain logic**: `@lumora/shared` (entities, geometry, and sync protocol)

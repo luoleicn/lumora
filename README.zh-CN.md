@@ -7,6 +7,7 @@ lumora 取意 Lumos + Aurora，是一款**本地优先（local-first）**的桌�
 ## 项目网站
 
 - 项目主页（GitHub Pages）：<https://luoleicn.github.io/lumora/>
+- [下载最新正式版](https://github.com/luoleicn/lumora/releases/latest)，支持 macOS、Linux 和 Windows。
 - 源码仓库：<https://github.com/luoleicn/lumora>
 
 ## 功能特性
@@ -19,12 +20,14 @@ lumora 取意 Lumos + Aurora，是一款**本地优先（local-first）**的桌�
 - **私有云同步**：原生 Tauri 同步引擎，直连每个用户自己的**七牛 Kodo（Qiniu）私有存储桶**；增量同步、内容寻址存储；arXiv PDF 按锁定版本号重建，无需重复上传。
 - **arXiv 支持**：通过 arXiv ID 或链接导入并自动下载 PDF，按标题检索 arXiv，或通过 arXiv ID 或链接在本地文献库中查找论文。
 - **Mendeley 导入**：OAuth 授权连接，增量同步文献元数据、文件夹与附件。
-- **macOS 原生集成**：原生菜单与快捷键、触控板双指缩放 PDF（`allowsMagnification`）等。
+- **macOS** 默认使用 PDFKit 原生图层，支持原生菜单、快捷键和触控板双指捏合缩放。可在 **View → PDF Renderer** 中切换到 PDFKit (PNG) 或 PDF.js。
+- **Linux** 在适应窗口宽度（Fit Width）模式下打开本地 PDF 时，可先显示首页，后台读取其余页面的尺寸。放大时可优先绘制可见区域，大页面支持分块渲染。后台标签释放页面图像，同时保留阅读位置。
 
 ## 技术栈
 
 - **桌面外壳**：Tauri 3 Alpha（Rust）
-- **前端**：React 19 + TypeScript + Vite 7，PDF 渲染用 `pdfjs-dist` / `react-pdf`
+- **前端**使用 React 19、TypeScript 和 Vite 7 构建。
+- **PDF 渲染**在 macOS 上默认使用 PDFKit，在 Linux 上使用 Poppler，在 Windows 上使用 PDF.js（`pdfjs-dist` / `react-pdf`）。macOS 也可选择 PDF.js。
 - **本地存储**：原生 SQLite（`rusqlite`，bundled）+ 文件系统落盘
 - **云同步**：七牛 Kodo（`qiniu-sdk`），密钥通过系统钥匙串（`keyring`）保存
 - **共享领域逻辑**：`@lumora/shared`（实体、几何、同步协议）
