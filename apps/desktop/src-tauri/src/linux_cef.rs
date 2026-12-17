@@ -3,6 +3,8 @@
 //! The unused source never enters Run(), so it asks for a zero timeout on
 //! every poll. Remove this workaround when upgrading to Chromium with CL 8829952.
 
+pub(crate) mod focus;
+
 use glib::{ffi, translate::from_glib, ControlFlow, MainContext, Priority, Source};
 use std::{ffi::CStr, os::unix::fs::FileTypeExt};
 

@@ -67,9 +67,8 @@ pub fn run() {
                 native_pdf::layers::watch_pressure(app);
                 macos::install_key_shortcut_monitor(app.handle().clone());
             }
-            // macOS uses `app` above; other platforms have no native setup yet.
-            #[cfg(not(target_os = "macos"))]
-            let _ = app;
+            #[cfg(target_os = "linux")]
+            linux_cef::focus::install(app);
             Ok(())
         })
         .menu(menu::build_menu)
